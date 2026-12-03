@@ -2347,9 +2347,6 @@
   }
 
   function renderUsage() {
-    if ($("#profileSheet")?.classList.contains("aq-console-sheet") && window.WittQuotaConsole) {
-      return;
-    }
     const payload = state.usage;
     if (!payload) {
       $("#usageContent").innerHTML = `<div class="usage-loading"><i></i><span>正在读取账号额度</span></div>`;
@@ -2468,22 +2465,24 @@
 
   function openProfile() {
     closeDrawer();
+    $("#profileSheet").classList.remove("aq-console-sheet");
+    $("#profileSheet .sheet-head h2").textContent = `${profileProvider(state.codexProfile) === "gemini" ? "Gemini" : profileProvider(state.codexProfile) === "claude" ? "Claude" : "GPT"} 额度`;
     $("#profileSheet").classList.add("open");
     $("#profileSheet").setAttribute("aria-hidden", "false");
+    renderUsage();
+    refreshUsage();
+  }
+
+  function openAllAccountsQuota() {
+    closeDrawer();
     if (window.WittQuotaConsole) {
       window.WittQuotaConsole.open({
         activeProfileFn: () => state.codexProfile,
-        switchAccountFn: (id) => {
-          closeProfile();
-          switchHarnessProfile(id);
-        },
+        switchAccountFn: (id) => switchHarnessProfile(id),
       });
-      refreshUsage();
       return;
     }
-    $("#profileSheet .sheet-head h2").textContent = `${profileProvider(state.codexProfile) === "gemini" ? "Gemini" : profileProvider(state.codexProfile) === "claude" ? "Claude" : "GPT"} 额度`;
-    renderUsage();
-    refreshUsage();
+    openProfile();
   }
 
   let adminDevices = [];
@@ -6640,7 +6639,7 @@
   document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeWorkspaceOverview(); });
   $("#closeDrawer").addEventListener("click", closeDrawer);
   $("#drawerBackdrop").addEventListener("click", closeDrawer);
-  $("#profileButton").addEventListener("click", openProfile);
+  $("#profileButton").addEventListener("click", openAllAccountsQuota);
   $("#localSshButton").addEventListener("click", openLocalSsh);
   $("#adminSettingsButton").addEventListener("click", openAdminSettings);
   $("#codexAccountsButton").addEventListener("click", openCodexAccounts);
@@ -6990,11 +6989,6 @@
     toast(`${day.dataset.usageDate} · ${Number(day.dataset.usageTokens || 0).toLocaleString("zh-CN")} tokens`);
   });
   $("#refreshQuota")?.addEventListener("click", () => {
-    if (window.WittQuotaConsole && $("#profileSheet")?.classList.contains("aq-console-sheet")) {
-      window.WittQuotaConsole.refresh();
-      refreshUsage();
-      return;
-    }
     if (state.usageLoading) return;
     state.usage = null;renderUsage();refreshUsage();
   });

@@ -11,6 +11,7 @@
   let activeFilter = "all";
   let lastData = null;
   let loading = false;
+  let isOpen = false;
   let getActiveProfile = () => "";
   let onSwitchAccount = null;
 
@@ -19,105 +20,188 @@
     const style = document.createElement("style");
     style.id = "aqConsoleStyles";
     style.textContent = `
-      /* Swiss Telemetry / Precision Quota Console — standalone visual identity */
-      #profileSheet.aq-console-sheet .sheet-card,
-      #profileSheet.aq-console-sheet > div:not(.sheet-backdrop) {
-        width: min(860px, calc(100vw - 24px)) !important;
-        max-width: 860px !important;
-        max-height: min(88vh, 840px) !important;
-        background: #f3f5f8 !important;
-        border: 1px solid #d7dde6 !important;
-        border-radius: 10px !important;
-        box-shadow: 0 24px 64px rgba(15, 23, 42, .22) !important;
-        color: #0f172a !important;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", system-ui, sans-serif;
+      /* Spacious Full-Viewport All-Accounts Quota Console (Swiss Telemetry Aesthetic) */
+      #aqOverlay {
+        position: fixed;
+        inset: 0;
+        z-index: 9200;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        background: rgba(15, 23, 42, .48);
+        backdrop-filter: blur(8px);
+        -webkit-backdrop-filter: blur(8px);
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity .18s ease;
+        box-sizing: border-box;
       }
-      :root[data-theme="dark"] #profileSheet.aq-console-sheet .sheet-card,
-      :root[data-theme="dark"] #profileSheet.aq-console-sheet > div:not(.sheet-backdrop) {
-        background: #0b0e14 !important;
-        border-color: #222938 !important;
-        color: #e6edf7 !important;
-        box-shadow: 0 28px 80px rgba(0, 0, 0, .65) !important;
+      #aqOverlay.open {
+        opacity: 1;
+        pointer-events: auto;
       }
-      #profileSheet.aq-console-sheet .sheet-head {
-        border-bottom: 1px solid #dce2eb;
-        padding-bottom: 12px;
-        margin-bottom: 14px;
-      }
-      :root[data-theme="dark"] #profileSheet.aq-console-sheet .sheet-head {
-        border-bottom-color: #1d2432;
-      }
-      #profileSheet.aq-console-sheet .sheet-head .eyebrow {
-        font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-        font-size: 10px;
-        letter-spacing: .16em;
-        color: #64748b;
-        text-transform: uppercase;
-      }
-      #profileSheet.aq-console-sheet .sheet-head h2 {
-        font-size: 18px;
-        font-weight: 700;
-        letter-spacing: -.02em;
-        margin: 2px 0 0;
-      }
-      #profileSheet.aq-console-sheet .quota-panel-refresh {
-        border-radius: 6px !important;
-        border: 1px solid #cbd5e1 !important;
-        background: #ffffff !important;
-        color: #0f172a !important;
-        font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-        font-size: 11.5px !important;
-        font-weight: 600 !important;
-        padding: 5px 11px !important;
-      }
-      :root[data-theme="dark"] #profileSheet.aq-console-sheet .quota-panel-refresh {
-        background: #141923 !important;
-        border-color: #2b3548 !important;
-        color: #e6edf7 !important;
+      :root[data-theme="dark"] #aqOverlay {
+        background: rgba(2, 6, 14, .72);
       }
 
-      .aq-wrap {
+      .aq-shell {
+        width: min(1240px, 95vw);
+        height: min(88vh, 880px);
+        background: #f4f6f9;
+        border: 1px solid #d5dce6;
+        border-radius: 14px;
+        box-shadow: 0 32px 96px rgba(15, 23, 42, .26);
+        color: #0f172a;
         display: flex;
         flex-direction: column;
-        gap: 14px;
-        padding-bottom: 8px;
+        overflow: hidden;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", system-ui, sans-serif;
       }
-      .aq-kpi-grid {
-        display: grid;
-        grid-template-columns: repeat(4, minmax(0, 1fr));
-        gap: 8px;
+      :root[data-theme="dark"] .aq-shell {
+        background: #0a0d13;
+        border-color: #202838;
+        color: #e6edf7;
+        box-shadow: 0 36px 110px rgba(0, 0, 0, .72);
       }
-      @media (max-width: 640px) {
-        .aq-kpi-grid {
-          grid-template-columns: repeat(2, minmax(0, 1fr));
+      @media (max-width: 720px) {
+        #aqOverlay {
+          padding: 0;
+        }
+        .aq-shell {
+          width: 100vw;
+          height: 100dvh;
+          border-radius: 0;
+          border: 0;
         }
       }
-      .aq-kpi {
+
+      .aq-header {
+        flex: none;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        padding: 22px 32px;
         background: #ffffff;
-        border: 1px solid #dde3ec;
-        border-radius: 8px;
-        padding: 10px 12px;
+        border-bottom: 1px solid #e1e7f0;
+      }
+      :root[data-theme="dark"] .aq-header {
+        background: #101520;
+        border-bottom-color: #1d2536;
+      }
+      @media (max-width: 720px) {
+        .aq-header {
+          padding: calc(16px + env(safe-area-inset-top)) 18px 16px;
+        }
+      }
+      .aq-title-group {
         display: flex;
         flex-direction: column;
         gap: 4px;
       }
+      .aq-eyebrow {
+        font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+        font-size: 11px;
+        letter-spacing: .16em;
+        color: #64748b;
+        text-transform: uppercase;
+      }
+      .aq-title {
+        margin: 0;
+        font-size: 22px;
+        font-weight: 750;
+        letter-spacing: -.025em;
+        line-height: 1.2;
+      }
+      .aq-head-actions {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .aq-btn {
+        height: 36px;
+        padding: 0 14px;
+        border-radius: 8px;
+        border: 1px solid #cbd5e1;
+        background: #ffffff;
+        color: #0f172a;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .aq-btn:hover { background: #f1f5f9; }
+      :root[data-theme="dark"] .aq-btn {
+        background: #171e2d;
+        border-color: #2b364d;
+        color: #e6edf7;
+      }
+      :root[data-theme="dark"] .aq-btn:hover { background: #202a3f; }
+      .aq-btn:disabled { opacity: .55; cursor: not-allowed; }
+      .aq-close-btn {
+        width: 36px;
+        padding: 0;
+        justify-content: center;
+        font-size: 18px;
+        line-height: 1;
+      }
+
+      .aq-body {
+        flex: 1 1 auto;
+        min-height: 0;
+        overflow-y: auto;
+        padding: 26px 32px 36px;
+        display: flex;
+        flex-direction: column;
+        gap: 22px;
+      }
+      @media (max-width: 720px) {
+        .aq-body {
+          padding: 18px 16px calc(24px + env(safe-area-inset-bottom));
+          gap: 18px;
+        }
+      }
+
+      .aq-kpi-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 16px;
+      }
+      @media (max-width: 820px) {
+        .aq-kpi-grid {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+          gap: 12px;
+        }
+      }
+      .aq-kpi {
+        background: #ffffff;
+        border: 1px solid #dfe5ee;
+        border-radius: 10px;
+        padding: 18px 22px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
       :root[data-theme="dark"] .aq-kpi {
-        background: #121722;
-        border-color: #202838;
+        background: #111622;
+        border-color: #1f2838;
       }
       .aq-kpi-label {
         font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-        font-size: 10px;
-        letter-spacing: .08em;
+        font-size: 11px;
+        letter-spacing: .1em;
         text-transform: uppercase;
         color: #64748b;
       }
       .aq-kpi-val {
         font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-        font-size: 20px;
-        font-weight: 700;
+        font-size: 28px;
+        font-weight: 750;
         font-variant-numeric: tabular-nums;
-        line-height: 1.1;
+        line-height: 1.15;
       }
       .aq-kpi-val.ok { color: #059669; }
       .aq-kpi-val.warn { color: #d97706; }
@@ -126,132 +210,131 @@
       :root[data-theme="dark"] .aq-kpi-val.warn { color: #fbbf24; }
       :root[data-theme="dark"] .aq-kpi-val.danger { color: #f87171; }
       .aq-kpi-sub {
-        font-size: 11px;
+        font-size: 12.5px;
         color: #64748b;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
       }
 
       .aq-toolbar {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 8px;
+        gap: 12px;
         flex-wrap: wrap;
       }
       .aq-tabs {
         display: inline-flex;
-        background: #e5eaf1;
-        padding: 3px;
-        border-radius: 7px;
-        gap: 2px;
+        background: #e4eaf2;
+        padding: 4px;
+        border-radius: 9px;
+        gap: 4px;
       }
       :root[data-theme="dark"] .aq-tabs {
-        background: #151b26;
-        border: 1px solid #202838;
+        background: #141a26;
+        border: 1px solid #1f2838;
       }
       .aq-tab {
         border: 0;
         background: transparent;
         color: #475569;
-        font-size: 12px;
+        font-size: 13px;
         font-weight: 600;
-        padding: 5px 10px;
-        border-radius: 5px;
+        padding: 7px 14px;
+        border-radius: 6px;
         cursor: pointer;
         display: inline-flex;
         align-items: center;
-        gap: 5px;
+        gap: 6px;
       }
-      :root[data-theme="dark"] .aq-tab {
-        color: #94a3b8;
-      }
+      :root[data-theme="dark"] .aq-tab { color: #94a3b8; }
       .aq-tab.active {
         background: #ffffff;
         color: #0f172a;
-        box-shadow: 0 1px 2px rgba(15, 23, 42, .08);
+        box-shadow: 0 1px 3px rgba(15, 23, 42, .08);
       }
       :root[data-theme="dark"] .aq-tab.active {
-        background: #232d40;
+        background: #222c40;
         color: #f8fafc;
       }
       .aq-tab-count {
         font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-        font-size: 10.5px;
+        font-size: 11.5px;
         opacity: .75;
+      }
+      .aq-hint {
+        font-size: 12.5px;
+        color: #64748b;
       }
 
       .aq-cards {
         display: grid;
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: 10px;
+        grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+        gap: 18px;
       }
-      @media (max-width: 700px) {
+      @media (max-width: 720px) {
         .aq-cards {
           grid-template-columns: 1fr;
+          gap: 14px;
         }
       }
       .aq-card {
-        position: relative;
         background: #ffffff;
-        border: 1px solid #dce2ec;
-        border-left: 3px solid #64748b;
-        border-radius: 8px;
-        padding: 13px 14px;
+        border: 1px solid #dce3ed;
+        border-top: 3px solid #64748b;
+        border-radius: 11px;
+        padding: 20px 22px;
         display: flex;
         flex-direction: column;
-        gap: 11px;
+        gap: 16px;
       }
       :root[data-theme="dark"] .aq-card {
-        background: #121722;
-        border-color: #202838;
+        background: #111622;
+        border-color: #1f2838;
       }
-      .aq-card[data-provider="gpt"] { border-left-color: #10b981; }
-      .aq-card[data-provider="gemini"] { border-left-color: #3b82f6; }
-      .aq-card[data-provider="claude"] { border-left-color: #f97316; }
+      .aq-card[data-provider="gpt"] { border-top-color: #10b981; }
+      .aq-card[data-provider="gemini"] { border-top-color: #3b82f6; }
+      .aq-card[data-provider="claude"] { border-top-color: #f97316; }
       .aq-card.is-current {
-        box-shadow: 0 0 0 1px #0f172a;
+        box-shadow: 0 0 0 1.5px #0f172a;
       }
       :root[data-theme="dark"] .aq-card.is-current {
-        box-shadow: 0 0 0 1px #38bdf8;
+        box-shadow: 0 0 0 1.5px #38bdf8;
       }
 
       .aq-card-head {
         display: flex;
         align-items: flex-start;
         justify-content: space-between;
-        gap: 8px;
+        gap: 12px;
       }
       .aq-ident {
         min-width: 0;
         display: flex;
         flex-direction: column;
-        gap: 3px;
+        gap: 5px;
       }
       .aq-name-row {
         display: flex;
         align-items: center;
-        gap: 6px;
+        gap: 8px;
         flex-wrap: wrap;
       }
       .aq-name {
-        font-size: 14px;
-        font-weight: 700;
-        letter-spacing: -.01em;
+        font-size: 16px;
+        font-weight: 750;
+        letter-spacing: -.015em;
       }
       .aq-tag {
         font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-        font-size: 10px;
+        font-size: 10.5px;
         font-weight: 700;
-        padding: 2px 6px;
-        border-radius: 4px;
+        padding: 3px 7px;
+        border-radius: 5px;
         text-transform: uppercase;
         background: #eef2f7;
         color: #334155;
       }
       :root[data-theme="dark"] .aq-tag {
-        background: #1e2636;
+        background: #1d2536;
         color: #cbd5e1;
       }
       .aq-tag.pro { background: #e0e7ff; color: #3730a3; }
@@ -260,7 +343,7 @@
       :root[data-theme="dark"] .aq-tag.live { background: #064e3b; color: #6ee7b7; }
       .aq-id-sub {
         font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-        font-size: 11px;
+        font-size: 11.5px;
         color: #64748b;
       }
       .aq-switch-btn {
@@ -268,10 +351,10 @@
         border: 1px solid #cbd5e1;
         background: #f8fafc;
         color: #0f172a;
-        font-size: 11px;
+        font-size: 12px;
         font-weight: 600;
-        padding: 4px 9px;
-        border-radius: 5px;
+        padding: 6px 12px;
+        border-radius: 7px;
         cursor: pointer;
       }
       .aq-switch-btn:hover { background: #e2e8f0; }
@@ -285,29 +368,29 @@
       .aq-meters {
         display: flex;
         flex-direction: column;
-        gap: 9px;
+        gap: 14px;
       }
       .aq-meter {
         display: flex;
         flex-direction: column;
-        gap: 4px;
+        gap: 6px;
       }
       .aq-meter-top {
         display: flex;
         align-items: baseline;
         justify-content: space-between;
-        gap: 8px;
+        gap: 10px;
       }
       .aq-meter-name {
-        font-size: 12px;
+        font-size: 13px;
         font-weight: 600;
         color: #334155;
       }
       :root[data-theme="dark"] .aq-meter-name { color: #cbd5e1; }
       .aq-meter-pct {
         font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-        font-size: 13px;
-        font-weight: 700;
+        font-size: 16px;
+        font-weight: 750;
         font-variant-numeric: tabular-nums;
       }
       .aq-meter-pct.ok { color: #059669; }
@@ -318,16 +401,15 @@
       :root[data-theme="dark"] .aq-meter-pct.danger { color: #f87171; }
 
       .aq-bar-track {
-        height: 7px;
-        border-radius: 3px;
+        height: 10px;
+        border-radius: 5px;
         background: #e6ebf2;
         overflow: hidden;
-        position: relative;
       }
       :root[data-theme="dark"] .aq-bar-track { background: #1e2636; }
       .aq-bar-fill {
         height: 100%;
-        border-radius: 3px;
+        border-radius: 5px;
         transition: width .3s ease;
       }
       .aq-bar-fill.ok { background: #10b981; }
@@ -335,28 +417,30 @@
       .aq-bar-fill.danger { background: #ef4444; }
       .aq-meter-reset {
         font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-        font-size: 10.5px;
+        font-size: 11.5px;
         color: #64748b;
       }
 
       .aq-foot {
+        margin-top: auto;
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 8px;
-        padding-top: 8px;
+        gap: 10px;
+        padding-top: 12px;
         border-top: 1px dashed #e2e8f0;
         font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-        font-size: 11px;
+        font-size: 11.5px;
         color: #64748b;
         flex-wrap: wrap;
       }
-      :root[data-theme="dark"] .aq-foot { border-top-color: #202838; }
+      :root[data-theme="dark"] .aq-foot { border-top-color: #1f2838; }
 
       .aq-alert {
-        padding: 8px 10px;
-        border-radius: 6px;
-        font-size: 12px;
+        padding: 12px 14px;
+        border-radius: 8px;
+        font-size: 13px;
+        line-height: 1.5;
         background: #fef2f2;
         border: 1px solid #fecaca;
         color: #991b1b;
@@ -370,16 +454,16 @@
         display: flex;
         align-items: center;
         justify-content: center;
-        gap: 10px;
-        padding: 40px 16px;
+        gap: 12px;
+        padding: 72px 20px;
         font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-        font-size: 12.5px;
+        font-size: 13.5px;
         color: #64748b;
       }
       .aq-spinner {
-        width: 16px;
-        height: 16px;
-        border: 2px solid #cbd5e1;
+        width: 18px;
+        height: 18px;
+        border: 2.5px solid #cbd5e1;
         border-top-color: #0f172a;
         border-radius: 50%;
         animation: aqSpin .7s linear infinite;
@@ -391,6 +475,59 @@
       @keyframes aqSpin { to { transform: rotate(360deg); } }
     `;
     document.head.appendChild(style);
+  }
+
+  function ensureOverlay() {
+    let overlay = $("aqOverlay");
+    if (overlay) return overlay;
+    overlay = document.createElement("div");
+    overlay.id = "aqOverlay";
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-modal", "true");
+    overlay.setAttribute("aria-label", "全账号额度看板");
+    overlay.innerHTML = `
+      <div class="aq-shell">
+        <header class="aq-header">
+          <div class="aq-title-group">
+            <span class="aq-eyebrow">ALL ACCOUNTS QUOTA TELEMETRY</span>
+            <h2 class="aq-title">全账号额度与用量</h2>
+          </div>
+          <div class="aq-head-actions">
+            <button type="button" class="aq-btn" id="aqRefreshBtn">刷新全部</button>
+            <button type="button" class="aq-btn aq-close-btn" id="aqCloseBtn" aria-label="关闭">×</button>
+          </div>
+        </header>
+        <div class="aq-body" id="aqBody"></div>
+      </div>`;
+    document.body.appendChild(overlay);
+
+    overlay.addEventListener("click", (event) => {
+      if (event.target === overlay || event.target.closest("#aqCloseBtn")) {
+        close();
+        return;
+      }
+      if (event.target.closest("#aqRefreshBtn")) {
+        fetchAll(true);
+        return;
+      }
+      const tab = event.target.closest("[data-aq-filter]");
+      if (tab) {
+        activeFilter = tab.dataset.aqFilter || "all";
+        renderView();
+        return;
+      }
+      const sw = event.target.closest("[data-aq-switch]");
+      if (sw && typeof onSwitchAccount === "function") {
+        const id = sw.dataset.aqSwitch;
+        close();
+        onSwitchAccount(id);
+      }
+    });
+
+    document.addEventListener("keydown", (event) => {
+      if (isOpen && event.key === "Escape") close();
+    });
+    return overlay;
   }
 
   function toneOf(pct) {
@@ -455,17 +592,19 @@
         <div class="aq-bar-track" role="progressbar" aria-valuenow="${clamped}" aria-valuemin="0" aria-valuemax="100">
           <div class="aq-bar-fill ${tone}" style="width:${known ? clamped : 0}%"></div>
         </div>
-        <span class="aq-meter-reset">重置：${esc(resetText)}</span>
+        <span class="aq-meter-reset">重置时间：${esc(resetText)}</span>
       </div>`;
   }
 
   function renderAccountCard(acc, activeId) {
     const isCurrent = acc.id === activeId;
     const providerLabel = acc.provider === "gemini" ? "GEMINI" : acc.provider === "claude" ? "CLAUDE" : "GPT";
-    const planBadge = acc.planType ? `<span class="aq-tag ${/pro/i.test(acc.planType) ? "pro" : ""}">${esc(acc.planType)}</span>` : `<span class="aq-tag">${providerLabel}</span>`;
+    const planBadge = acc.planType
+      ? `<span class="aq-tag ${/pro/i.test(acc.planType) ? "pro" : ""}">${esc(acc.planType)}</span>`
+      : `<span class="aq-tag">${providerLabel}</span>`;
     const liveBadge = isCurrent ? `<span class="aq-tag live">● 当前使用</span>` : "";
     const switchBtn = !isCurrent && acc.authenticated
-      ? `<button type="button" class="aq-switch-btn" data-aq-switch="${esc(acc.id)}">切换</button>`
+      ? `<button type="button" class="aq-switch-btn" data-aq-switch="${esc(acc.id)}">切换到此账号</button>`
       : "";
 
     let bodyHtml = "";
@@ -479,12 +618,12 @@
       const isPro = /pro/i.test(rl.planType || "");
       if (rl.primary && !isPro) {
         const rem = Math.max(0, 100 - Math.round(Number(rl.primary.usedPercent || 0)));
-        const label = rl.primary.windowDurationMins >= 1440 ? "周期额度" : "5 小时额度";
+        const label = rl.primary.windowDurationMins >= 1440 ? "周期额度" : "5 小时窗口额度";
         meters.push(renderMeter(label, rem, formatReset(rl.primary.resetsAt)));
       }
       if (rl.secondary) {
         const rem = Math.max(0, 100 - Math.round(Number(rl.secondary.usedPercent || 0)));
-        meters.push(renderMeter(isPro ? "Pro 本周额度" : "本周额度", rem, formatReset(rl.secondary.resetsAt)));
+        meters.push(renderMeter(isPro ? "Pro 本周额度" : "本周窗口额度", rem, formatReset(rl.secondary.resetsAt)));
       } else if (rl.primary && isPro) {
         const rem = Math.max(0, 100 - Math.round(Number(rl.primary.usedPercent || 0)));
         meters.push(renderMeter("Pro 额度", rem, formatReset(rl.primary.resetsAt)));
@@ -495,7 +634,7 @@
       footHtml = `
         <div class="aq-foot">
           <span>累计 ${esc(formatTokens(sum.lifetimeTokens))} · 峰值 ${esc(formatTokens(sum.peakDailyTokens))}</span>
-          <span>${credits > 0 ? `重置券 ${credits} 次` : `连续 ${Number(sum.currentStreakDays || 0)} 天`}</span>
+          <span>${credits > 0 ? `可用重置券 ${credits} 次` : `连续使用 ${Number(sum.currentStreakDays || 0)} 天`}</span>
         </div>`;
     } else {
       const meters = [];
@@ -509,7 +648,7 @@
       bodyHtml = meters.length
         ? `<div class="aq-meters">${meters.join("")}</div>`
         : `<div class="aq-alert">${esc(acc.quota?.message || "官方未返回额度池明细")}</div>`;
-      footHtml = `<div class="aq-foot"><span>${providerLabel} 官方池</span><span>共 ${meters.length} 项指标</span></div>`;
+      footHtml = `<div class="aq-foot"><span>${providerLabel} 官方额度池</span><span>共 ${meters.length} 项指标</span></div>`;
     }
 
     return `
@@ -521,7 +660,7 @@
               ${planBadge}
               ${liveBadge}
             </div>
-            <span class="aq-id-sub">ID: ${esc(acc.id)}</span>
+            <span class="aq-id-sub">PROFILE · ${esc(acc.id)}</span>
           </div>
           ${switchBtn}
         </div>
@@ -531,12 +670,16 @@
   }
 
   function renderView() {
-    ensureStyles();
-    const container = $("usageContent");
-    if (!container) return;
+    const body = $("aqBody");
+    if (!body) return;
+    const refreshBtn = $("aqRefreshBtn");
+    if (refreshBtn) {
+      refreshBtn.disabled = loading;
+      refreshBtn.textContent = loading ? "刷新中…" : "刷新全部";
+    }
 
     if (loading && !lastData) {
-      container.innerHTML = `<div class="aq-loading"><span class="aq-spinner"></span><span>正在并行拉取全部账号实时额度…</span></div>`;
+      body.innerHTML = `<div class="aq-loading"><span class="aq-spinner"></span><span>正在并行读取所有已登录账号的实时额度…</span></div>`;
       return;
     }
 
@@ -562,47 +705,46 @@
       : "—";
 
     const tabs = [
-      { key: "all", label: "全部", count: counts.all },
+      { key: "all", label: "全部账号", count: counts.all },
       { key: "gpt", label: "GPT", count: counts.gpt },
       { key: "gemini", label: "Gemini", count: counts.gemini },
       { key: "claude", label: "Claude", count: counts.claude },
     ].filter((t) => t.key === "all" || t.count > 0);
 
-    container.innerHTML = `
-      <div class="aq-wrap">
-        <section class="aq-kpi-grid" aria-label="账号额度总览">
-          <div class="aq-kpi">
-            <span class="aq-kpi-label">ACCOUNTS</span>
-            <strong class="aq-kpi-val">${counts.all}</strong>
-            <span class="aq-kpi-sub">GPT ${counts.gpt} · Gem ${counts.gemini}${counts.claude ? ` · Cla ${counts.claude}` : ""}</span>
-          </div>
-          <div class="aq-kpi">
-            <span class="aq-kpi-label">HEALTHY</span>
-            <strong class="aq-kpi-val ok">${healthy}</strong>
-            <span class="aq-kpi-sub">剩余 &gt; 25%</span>
-          </div>
-          <div class="aq-kpi">
-            <span class="aq-kpi-label">ATTENTION</span>
-            <strong class="aq-kpi-val ${attention > 0 ? "warn" : ""}">${attention}</strong>
-            <span class="aq-kpi-sub">偏低或读取异常</span>
-          </div>
-          <div class="aq-kpi">
-            <span class="aq-kpi-label">SYNCED</span>
-            <strong class="aq-kpi-val" style="font-size:15px;padding-top:4px;">${esc(updatedTime)}</strong>
-            <span class="aq-kpi-sub">${loading ? "正在刷新…" : "所有平台实时汇总"}</span>
-          </div>
-        </section>
-
-        <div class="aq-toolbar">
-          <div class="aq-tabs" role="tablist">
-            ${tabs.map((t) => `<button type="button" role="tab" class="aq-tab${activeFilter === t.key ? " active" : ""}" data-aq-filter="${t.key}">${t.label}<span class="aq-tab-count">${t.count}</span></button>`).join("")}
-          </div>
+    body.innerHTML = `
+      <section class="aq-kpi-grid" aria-label="账号额度总览">
+        <div class="aq-kpi">
+          <span class="aq-kpi-label">ACCOUNTS</span>
+          <strong class="aq-kpi-val">${counts.all}</strong>
+          <span class="aq-kpi-sub">GPT ${counts.gpt} · Gemini ${counts.gemini}${counts.claude ? ` · Claude ${counts.claude}` : ""}</span>
         </div>
+        <div class="aq-kpi">
+          <span class="aq-kpi-label">HEALTHY</span>
+          <strong class="aq-kpi-val ok">${healthy}</strong>
+          <span class="aq-kpi-sub">全部额度池剩余 &gt; 25%</span>
+        </div>
+        <div class="aq-kpi">
+          <span class="aq-kpi-label">ATTENTION</span>
+          <strong class="aq-kpi-val ${attention > 0 ? "warn" : ""}">${attention}</strong>
+          <span class="aq-kpi-sub">额度偏低或暂不可读</span>
+        </div>
+        <div class="aq-kpi">
+          <span class="aq-kpi-label">LAST SYNC</span>
+          <strong class="aq-kpi-val" style="font-size:20px;padding-top:6px;">${esc(updatedTime)}</strong>
+          <span class="aq-kpi-sub">${loading ? "正在同步最新数据…" : "多平台并行实时汇总"}</span>
+        </div>
+      </section>
 
-        <section class="aq-cards">
-          ${filtered.length ? filtered.map((a) => renderAccountCard(a, activeId)).join("") : '<div class="aq-alert">当前筛选条件下暂无已登录账号</div>'}
-        </section>
-      </div>`;
+      <div class="aq-toolbar">
+        <div class="aq-tabs" role="tablist">
+          ${tabs.map((t) => `<button type="button" role="tab" class="aq-tab${activeFilter === t.key ? " active" : ""}" data-aq-filter="${t.key}">${t.label}<span class="aq-tab-count">${t.count}</span></button>`).join("")}
+        </div>
+        <span class="aq-hint">点击顶部额度胶囊仍仅查看当前对话账号</span>
+      </div>
+
+      <section class="aq-cards">
+        ${filtered.length ? filtered.map((a) => renderAccountCard(a, activeId)).join("") : '<div class="aq-alert">当前筛选条件下暂无已登录账号</div>'}
+      </section>`;
   }
 
   async function fetchAll(force = false) {
@@ -627,22 +769,10 @@
     }
   }
 
-  function bindEventsOnce() {
-    const content = $("usageContent");
-    if (!content || content.dataset.aqBound) return;
-    content.dataset.aqBound = "1";
-    content.addEventListener("click", (event) => {
-      const tab = event.target.closest("[data-aq-filter]");
-      if (tab) {
-        activeFilter = tab.dataset.aqFilter || "all";
-        renderView();
-        return;
-      }
-      const sw = event.target.closest("[data-aq-switch]");
-      if (sw && typeof onSwitchAccount === "function") {
-        onSwitchAccount(sw.dataset.aqSwitch);
-      }
-    });
+  function close() {
+    isOpen = false;
+    const overlay = $("aqOverlay");
+    if (overlay) overlay.classList.remove("open");
   }
 
   window.WittQuotaConsole = {
@@ -650,18 +780,13 @@
       if (typeof activeProfileFn === "function") getActiveProfile = activeProfileFn;
       if (typeof switchAccountFn === "function") onSwitchAccount = switchAccountFn;
       ensureStyles();
-      bindEventsOnce();
-      const sheet = $("profileSheet");
-      if (sheet) {
-        sheet.classList.add("aq-console-sheet");
-        const title = sheet.querySelector(".sheet-head h2");
-        if (title) title.textContent = "全账号额度看板";
-        const eyebrow = sheet.querySelector(".sheet-head .eyebrow");
-        if (eyebrow) eyebrow.textContent = "ALL ACCOUNTS QUOTA TELEMETRY";
-      }
+      const overlay = ensureOverlay();
+      isOpen = true;
+      overlay.classList.add("open");
       renderView();
       fetchAll(force);
     },
+    close,
     refresh() {
       fetchAll(true);
     },
