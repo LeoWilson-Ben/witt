@@ -271,10 +271,11 @@
               <button type="button" class="ra-btn ra-btn-sm" data-ra-copy="${escapeHtml(activeCode)}">复制接收码</button>
             ` : ""}
           </div>
-          ${pairStatusText ? `<div class="ra-meta" id="raPairStatus">${escapeHtml(pairStatusText)}</div>` : '<div class="ra-meta" id="raPairStatus">客户机支持「纯一键配置包」或「定制版 RustDesk 被控端」，填入 6 位接收码即可直传。</div>'}
+          ${pairStatusText ? `<div class="ra-meta" id="raPairStatus">${escapeHtml(pairStatusText)}</div>` : '<div class="ra-meta" id="raPairStatus">下载单文件 Setup-Agent.bat 在客户机双击运行，输入上方 6 位验证码即可一键配置成功（已内置完整配置）。</div>'}
           <div class="ra-actions">
-            ${hasAgentKit ? '<a class="ra-btn ra-btn-sm" href="/vault-api/remote-assist/ssh/agent-kit" download="RemoteDev-Standalone-Preconfigured.zip">下载客户机纯一键包 (已预填配置)</a>' : ""}
-            <a class="ra-btn ra-btn-sm" href="https://github.com/LeoWilson-Ben/rustdesk-remote-dev/releases" target="_blank" rel="noopener">下载定制版 RustDesk (桌面兜底)</a>
+            <a class="ra-btn ra-btn-sm ra-btn-primary" href="/vault-api/remote-assist/ssh/download/Setup-Agent.bat" download="Setup-Agent.bat">下载被控端 Setup-Agent.bat</a>
+            <a class="ra-btn ra-btn-sm" href="/vault-api/remote-assist/ssh/download/Receive-Key.bat" download="Receive-Key.bat">下载主控端 Receive-Key.bat</a>
+            <a class="ra-btn ra-btn-sm" href="/vault-api/remote-assist/ssh/download/Uninstall-Agent.bat" download="Uninstall-Agent.bat">下载卸载工具 Uninstall-Agent.bat</a>
           </div>
           <details class="ra-details">
             <summary>离线兜底：手动粘贴客户机 Base64 密钥包</summary>

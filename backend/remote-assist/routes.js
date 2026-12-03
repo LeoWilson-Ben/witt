@@ -29,6 +29,22 @@ function createAssistRoutes({ sessions, sshController, chatFor, readJsonBody, se
   function handleOperator(req, res, url, principal) {
     if (!url.pathname.startsWith("/remote-assist/")) return false;
     if (!principal?.admin || !principal.userId) { sendJson(res, 403, {error:"admin_required"}); return true; }
+    if (sshController && req.method === "GET" && url.pathname.startsWith("/remote-assist/ssh/download/")) {
+      const fileName = decodeURIComponent(url.pathname.slice("/remote-assist/ssh/download/".length));
+      const allowedFiles = new Set(["Setup-Agent.bat", "Receive-Key.bat", "Uninstall-Agent.bat"]);
+      if (!allowedFiles.has(fileName)) { sendJson(res, 404, { error: "FILE_NOT_FOUND" }); return true; }
+      const filePath = `/srv/projects/rustdesk-custom/standalone/${fileName}`;
+      if (!fs.existsSync(filePath)) { sendJson(res, 404, { error: "FILE_NOT_FOUND" }); return true; }
+      const stat = fs.statSync(filePath);
+      res.writeHead(200, {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": stat.size,
+        "Content-Disposition": `attachment; filename="${fileName}"`,
+        "Cache-Control": "no-store",
+      });
+      fs.createReadStream(filePath).pipe(res);
+      return true;
+    }
     if (sshController && req.method === "GET" && url.pathname === "/remote-assist/ssh/agent-kit") {
       const kitPath = sshController.getAgentKitPath();
       if (!kitPath) { sendJson(res, 404, { error: "AGENT_KIT_NOT_FOUND" }); return true; }
