@@ -1,7 +1,9 @@
 "use strict";
 
-function createAssistRoutes({ sessions, chatFor, readJsonBody, sendJson, prepareWorkspace }) {
-  const json = (req) => new Promise((resolve, reject) => readJsonBody(req, 8192, (e, b) => e ? reject(e) : resolve(b || {})));
+const fs = require("fs");
+
+function createAssistRoutes({ sessions, sshController, chatFor, readJsonBody, sendJson, prepareWorkspace }) {
+  const json = (req) => new Promise((resolve, reject) => readJsonBody(req, 131072, (e, b) => e ? reject(e) : resolve(b || {})));
   const bearer = req => String(req.headers.authorization || "").replace(/^Bearer /, "");
   const handle = (req, res, work) => {
     res.setHeader("Cache-Control", "no-store");
@@ -27,7 +29,41 @@ function createAssistRoutes({ sessions, chatFor, readJsonBody, sendJson, prepare
   function handleOperator(req, res, url, principal) {
     if (!url.pathname.startsWith("/remote-assist/")) return false;
     if (!principal?.admin || !principal.userId) { sendJson(res, 403, {error:"admin_required"}); return true; }
+    if (sshController && req.method === "GET" && url.pathname === "/remote-assist/ssh/agent-kit") {
+      const kitPath = sshController.getAgentKitPath();
+      if (!kitPath) { sendJson(res, 404, { error: "AGENT_KIT_NOT_FOUND" }); return true; }
+      const stat = fs.statSync(kitPath);
+      res.writeHead(200, {
+        "Content-Type": "application/zip",
+        "Content-Length": stat.size,
+        "Content-Disposition": 'attachment; filename="RemoteDev-Standalone-Preconfigured.zip"',
+        "Cache-Control": "no-store",
+      });
+      fs.createReadStream(kitPath).pipe(res);
+      return true;
+    }
     return handle(req, res, async () => {
+      if (sshController && url.pathname.startsWith("/remote-assist/ssh/")) {
+        if (req.method === "GET" && url.pathname === "/remote-assist/ssh/peers") {
+          return { peers: sshController.listPeers(), hasAgentKit: Boolean(sshController.getAgentKitPath()) };
+        }
+        if (req.method === "POST" && url.pathname === "/remote-assist/ssh/pair/create") {
+          return await sshController.createPairCode();
+        }
+        if (req.method === "GET" && url.pathname === "/remote-assist/ssh/pair/poll") {
+          return await sshController.pollPairCode(url.searchParams.get("code"));
+        }
+        if (req.method === "POST" && url.pathname === "/remote-assist/ssh/import") {
+          const body = await json(req);
+          return { peer: sshController.importBundle(body.bundle) };
+        }
+        const peerMatch = url.pathname.match(/^\/remote-assist\/ssh\/peers\/([^/]+)\/(test|delete)$/);
+        if (peerMatch && req.method === "POST") {
+          const peerId = decodeURIComponent(peerMatch[1]);
+          if (peerMatch[2] === "test") return await sshController.testPeer(peerId);
+          if (peerMatch[2] === "delete") return sshController.removePeer(peerId);
+        }
+      }
       if (url.pathname === "/remote-assist/sessions") {
         if (req.method === "POST") return sessions.create(principal, await json(req));
         if (req.method === "GET") { sessions.sweep(); return {sessions:[...sessions.sessions.values()].filter(s => s.operator_id === principal.userId).map(s => sessions.public(s))}; }
