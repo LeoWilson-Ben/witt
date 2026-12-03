@@ -640,6 +640,11 @@ class ChatService {
       return true;
     }
 
+    if (req.method === "GET" && url.pathname === "/chat/usage/all") {
+      this.readAllAccountUsages(res, { force: url.searchParams.get("force") === "1" });
+      return true;
+    }
+
     if (req.method === "POST" && url.pathname === "/chat/usage/reset") {
       this.consumeRateLimitReset(res, url.searchParams.get("conversationId"));
       return true;
@@ -1283,6 +1288,10 @@ class ChatService {
 
   async readAccountUsage(res, conversationId = null) {
     return this._usage().readAccountUsage(res, conversationId);
+  }
+
+  async readAllAccountUsages(res, options = {}) {
+    return this._usage().readAllAccountUsages(res, options);
   }
 
   withConversationUsage(payload, conversationId) {

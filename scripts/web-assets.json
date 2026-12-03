@@ -10,5 +10,6 @@
   "server-browser-panel.js",
   "xuanyu-build-panel.js",
   "input-autocomplete.js",
-  "antigravity-bg.js"
+  "antigravity-bg.js",
+  "quota-console.js"
 ]

@@ -2347,6 +2347,9 @@
   }
 
   function renderUsage() {
+    if ($("#profileSheet")?.classList.contains("aq-console-sheet") && window.WittQuotaConsole) {
+      return;
+    }
     const payload = state.usage;
     if (!payload) {
       $("#usageContent").innerHTML = `<div class="usage-loading"><i></i><span>正在读取账号额度</span></div>`;
@@ -2465,9 +2468,20 @@
 
   function openProfile() {
     closeDrawer();
-    $("#profileSheet .sheet-head h2").textContent = `${profileProvider(state.codexProfile) === "gemini" ? "Gemini" : profileProvider(state.codexProfile) === "claude" ? "Claude" : "GPT"} 额度`;
     $("#profileSheet").classList.add("open");
     $("#profileSheet").setAttribute("aria-hidden", "false");
+    if (window.WittQuotaConsole) {
+      window.WittQuotaConsole.open({
+        activeProfileFn: () => state.codexProfile,
+        switchAccountFn: (id) => {
+          closeProfile();
+          switchHarnessProfile(id);
+        },
+      });
+      refreshUsage();
+      return;
+    }
+    $("#profileSheet .sheet-head h2").textContent = `${profileProvider(state.codexProfile) === "gemini" ? "Gemini" : profileProvider(state.codexProfile) === "claude" ? "Claude" : "GPT"} 额度`;
     renderUsage();
     refreshUsage();
   }
@@ -6976,6 +6990,11 @@
     toast(`${day.dataset.usageDate} · ${Number(day.dataset.usageTokens || 0).toLocaleString("zh-CN")} tokens`);
   });
   $("#refreshQuota")?.addEventListener("click", () => {
+    if (window.WittQuotaConsole && $("#profileSheet")?.classList.contains("aq-console-sheet")) {
+      window.WittQuotaConsole.refresh();
+      refreshUsage();
+      return;
+    }
     if (state.usageLoading) return;
     state.usage = null;renderUsage();refreshUsage();
   });
