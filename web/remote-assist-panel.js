@@ -273,7 +273,7 @@
           </div>
           ${pairStatusText ? `<div class="ra-meta" id="raPairStatus">${escapeHtml(pairStatusText)}</div>` : '<div class="ra-meta" id="raPairStatus">客户机支持「纯一键配置包」或「定制版 RustDesk 被控端」，填入 6 位接收码即可直传。</div>'}
           <div class="ra-actions">
-            ${hasAgentKit ? '<a class="ra-btn ra-btn-sm" href="/remote-assist/ssh/agent-kit" download>下载客户机纯一键包 (已预填配置)</a>' : ""}
+            ${hasAgentKit ? '<a class="ra-btn ra-btn-sm" href="/vault-api/remote-assist/ssh/agent-kit" download="RemoteDev-Standalone-Preconfigured.zip">下载客户机纯一键包 (已预填配置)</a>' : ""}
             <a class="ra-btn ra-btn-sm" href="https://github.com/LeoWilson-Ben/rustdesk-remote-dev/releases" target="_blank" rel="noopener">下载定制版 RustDesk (桌面兜底)</a>
           </div>
           <details class="ra-details">
