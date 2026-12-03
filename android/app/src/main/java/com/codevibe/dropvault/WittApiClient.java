@@ -231,9 +231,70 @@ final class WittApiClient {
                 }
             } catch (Exception error) {
                 callJs("window.DropVault.onActivationError(" +
-                    JSONObject.quote("邀请码激活失败，请检查后重试") + ")");
+                    JSONObject.quote("激活码或配对码无效，请检查后重试") + ")");
             } finally {
                 if (connection != null) connection.disconnect();
+            }
+        });
+    }
+
+    void pairJoin(String pairCode, boolean mergeData) {
+        network.execute(() -> {
+            HttpURLConnection connection = null;
+            try {
+                connection = openApiConnection("auth/pair-join", "POST");
+                connection.setReadTimeout(60_000);
+                connection.setDoOutput(true);
+                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                JSONObject payload = new JSONObject()
+                    .put("pairCode", pairCode == null ? "" : pairCode.trim())
+                    .put("mergeData", mergeData)
+                    .put("deviceName", Build.MANUFACTURER + " " + Build.MODEL);
+                byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
+                connection.setFixedLengthStreamingMode(bytes.length);
+                try (OutputStream output = connection.getOutputStream()) { output.write(bytes); }
+                int status = connection.getResponseCode();
+                String body = readBody(status >= 200 && status < 300
+                    ? connection.getInputStream() : connection.getErrorStream());
+                if (status >= 200 && status < 300) {
+                    JSONObject result = new JSONObject(body);
+                    String token = result.optString("token", "");
+                    if (!token.isEmpty()) {
+                        if (!authStore.saveToken(token, true)) {
+                            throw new IllegalStateException("设备新凭据未能保存");
+                        }
+                    }
+                    callJs("window.DropVault.onPairJoined(" + JSONObject.quote(body) + ")");
+                } else {
+                    callJs("window.DropVault.onPairJoinError(" + JSONObject.quote(apiError(body)) + ")");
+                }
+            } catch (Exception error) {
+                callJs("window.DropVault.onPairJoinError(" +
+                    JSONObject.quote("多端绑定失败，请检查配对码与网络后重试") + ")");
+            } finally {
+                if (connection != null) connection.disconnect();
+            }
+        });
+    }
+
+    void logoutDevice() {
+        network.execute(() -> {
+            HttpURLConnection connection = null;
+            try {
+                if (!authStore.apiToken().isEmpty()) {
+                    connection = openApiConnection("auth/logout", "POST");
+                    connection.setDoOutput(true);
+                    connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                    byte[] bytes = "{}".getBytes(StandardCharsets.UTF_8);
+                    connection.setFixedLengthStreamingMode(bytes.length);
+                    try (OutputStream output = connection.getOutputStream()) { output.write(bytes); }
+                    connection.getResponseCode();
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (connection != null) connection.disconnect();
+                authStore.clearTokenAndResetDevice();
+                callJs("window.DropVault.onLoggedOut()");
             }
         });
     }
@@ -272,6 +333,9 @@ final class WittApiClient {
         boolean allowed = clean.matches("chat/(projects|schedules)(/[a-f0-9-]{36}(/(conversations|run))?)?")
             || clean.matches("chat/conversations/[a-f0-9-]{36}/(cancel|retry|artifact-content)")
             || clean.equals("chat/notifications")
+            || clean.equals("auth/pair-code")
+            || clean.equals("auth/my-devices")
+            || clean.matches("auth/my-devices/[a-f0-9-]{36}/(disable|note)")
             || clean.matches("windows-nodes(/[a-f0-9-]{36}/tasks)?")
             || clean.equals("windows-nodes/pair");
         if (!allowed || endpoint.contains("..") ||

@@ -57,33 +57,41 @@
       success, "onAppServerActionError", "操作失败，请重试");
   }
 
+  function triggerBrowserDownload(url, name) {
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = name || "Witt-文件";
+    link.rel = "noopener";
+    link.style.display = "none";
+    document.body.append(link);
+    link.click();
+    setTimeout(() => link.remove(), 1000);
+  }
+
   function download(path, name, artifact = null) {
     const progress = (status, loaded = 0, total = 0, error = "") => {
       if (artifact) callback("onArtifactDownloadProgress", payload({ ...artifact, status, loaded, total, error }));
     };
     return Promise.resolve().then(async () => {
       progress("starting");
-      const response = await fetch(API + path, { credentials: "same-origin", cache: "no-store" });
-      if (!response.ok) throw new Error(`下载失败（${response.status}）`);
-      const total = Number(response.headers.get("Content-Length")) || 0;
-      let loaded = 0; const chunks = [];
-      if (response.body) {
-        const reader = response.body.getReader();
-        for (;;) {
-          const result = await reader.read();
-          if (result.done) break;
-          chunks.push(result.value); loaded += result.value.byteLength;
-          progress("downloading", loaded, total);
+      let downloadUrl = API + path;
+      let total = 0;
+      if (artifact) {
+        try {
+          const ticketText = await request(`${path}/download-ticket`, { method: "POST", json: {} });
+          const ticket = parse(ticketText);
+          if (ticket && typeof ticket.url === "string" && ticket.url) {
+            downloadUrl = ticket.url;
+            total = Number(ticket.size) || 0;
+          }
+        } catch {
+          // Fall back to direct same-origin download URL if ticket endpoint is unavailable.
         }
-      } else { const buffer = await response.arrayBuffer(); chunks.push(buffer); loaded = buffer.byteLength; }
-      progress("saving", loaded, total);
-      const url = URL.createObjectURL(new Blob(chunks, { type: response.headers.get("Content-Type") || "application/octet-stream" }));
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = name || "Witt-文件";
-      document.body.append(link); link.click(); link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 60_000);
-      progress("completed", loaded, total || loaded);
+      }
+      triggerBrowserDownload(downloadUrl, name);
+      if (artifact) {
+        progress("external", 0, total);
+      }
     }).catch((error) => {
       if (artifact) progress("failed", 0, 0, error.message || "下载失败");
       else callback("onChatError", error.message || "下载失败");
@@ -119,7 +127,33 @@
           deviceName: `${navigator.platform || "浏览器"} · Web`,
         },
       }).then((text) => callback("onActivation", text))
-        .catch((error) => callback("onActivationError", error.message || "邀请码激活失败"));
+        .catch((error) => callback("onActivationError", error.message || "激活码或配对码无效"));
+    },
+    pairJoin(pairCode, mergeData = true) {
+      request("auth/pair-join", {
+        method: "POST",
+        headers: { "X-Witt-Client": "browser" },
+        json: {
+          pairCode: String(pairCode || "").trim(),
+          mergeData: mergeData !== false,
+          deviceName: `${navigator.platform || "浏览器"} · Web`,
+        },
+      }).then((text) => callback("onPairJoined", text))
+        .catch((error) => callback("onPairJoinError", error.message || "多端绑定失败"));
+    },
+    logoutDevice() {
+      this.unsubscribeConversationEvents();
+      request("auth/logout", {
+        method: "POST",
+        headers: { "X-Witt-Client": "browser" },
+        json: {},
+      }).catch(() => {}).finally(() => {
+        try {
+          localStorage.setItem("witt_web_device_id", crypto.randomUUID());
+          localStorage.removeItem("witt_web_cache_scope");
+        } catch {}
+        callback("onLoggedOut");
+      });
     },
     requestConversations() {
       run("chat/conversations", {}, "onConversations", "onChatError", "无法读取对话");
@@ -263,6 +297,14 @@
     startCodexLogin(profileId) {
       run(`codex/accounts/${encode(profileId)}/login/start`, { method: "POST", json: {} },
         "onCodexLoginStarted", "onAdminError", "无法开始登录");
+    },
+    startNewCodexLogin() {
+      run("codex/accounts/new/login/start", { method: "POST", json: {} },
+        "onCodexLoginStarted", "onAdminError", "无法创建新账号登录");
+    },
+    deleteCodexAccount(profileId) {
+      run(`codex/accounts/${encode(profileId)}/delete`, { method: "POST", json: {} },
+        "onCodexAccountDeleted", "onAdminError", "无法删除账号");
     },
     requestCodexLoginStatus(profileId) {
       run(`codex/accounts/${encode(profileId)}/login/status`, {},

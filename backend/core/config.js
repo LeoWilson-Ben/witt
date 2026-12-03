@@ -3,7 +3,9 @@
 const fs = require("node:fs");
 const path = require("node:path");
 
-function loadCodexProfiles(codexWorkDir, extraHomes = null) {
+const CODEX_ACCOUNTS_ROOT = "/var/lib/witt/.codex-accounts";
+
+function loadCodexProfiles(codexWorkDir, extraHomes = null, accountsRoot = CODEX_ACCOUNTS_ROOT) {
   const profiles = {
     default: {
       id: "default",
@@ -34,6 +36,23 @@ function loadCodexProfiles(codexWorkDir, extraHomes = null) {
       profiles[id] = { id, label: `Codex ${id}`, codexHome: home, workDir: codexWorkDir };
     }
   }
+  try {
+    if (accountsRoot && fs.existsSync(accountsRoot)) {
+      for (const entry of fs.readdirSync(accountsRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const id = entry.name;
+        if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(id) || profiles[id]) continue;
+        const home = path.join(accountsRoot, id);
+        if (!fs.existsSync(path.join(home, "auth.json"))) continue;
+        let label = `GPT ${id}`;
+        try {
+          const meta = JSON.parse(fs.readFileSync(path.join(home, "witt-profile.json"), "utf8"));
+          if (meta?.label) label = String(meta.label).slice(0, 60);
+        } catch {}
+        profiles[id] = { id, label, codexHome: home, workDir: codexWorkDir, dynamic: true };
+      }
+    }
+  } catch {}
   return profiles;
 }
 
@@ -58,6 +77,7 @@ function loadConfig(env = process.env) {
       .filter(Boolean),
   );
   const serverMigrationTargetUrl = String(env.WITT_MIGRATION_TARGET_URL || "").trim();
+  const downloadOrigin = String(env.WITT_DOWNLOAD_ORIGIN || "").trim().replace(/\/+$/, "");
 
   return {
     host,
@@ -75,6 +95,7 @@ function loadConfig(env = process.env) {
     codexProfiles,
     allowedBrowserOrigins,
     serverMigrationTargetUrl,
+    downloadOrigin,
     licreBuildDir: env.WITT_LICRE_BUILD_DIR || "/data/builds",
     licreConsoleDir: env.WITT_LICRE_CONSOLE_DIR || "/data/xuanyu-build-console",
     xuanyuPreviewDir: env.WITT_XUANYU_PREVIEW_DIR || "/data/xuanyu-build-console/repo/build/web",
@@ -87,4 +108,5 @@ function loadConfig(env = process.env) {
 module.exports = {
   loadConfig,
   loadCodexProfiles,
+  CODEX_ACCOUNTS_ROOT,
 };

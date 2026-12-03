@@ -20,7 +20,7 @@ assert.ok(appJs.includes("function conversationModelBadge("), "app-workspace mus
 
 const fnMatch = appJs.match(/function conversationModelBadge\(item\) \{[\s\S]*?\n  \}/);
 assert.ok(fnMatch, "conversationModelBadge function must be extractable");
-const names = ["preservePendingModel", "modelSource", "modelDisplayName"];
+const names = ["preservePendingModel", "modelSource", "modelDisplayName", "composerModelDisplayName"];
 const dependencies = names.map(name => {
   const match = appJs.match(new RegExp("function " + name + "\\([^]*?\\n  \\}"));
   assert.ok(match, name + " must be extractable");
@@ -29,13 +29,14 @@ const dependencies = names.map(name => {
 const state = { activeId: "active", model: "stellarbit:claude-sonnet", capabilities: { models: [] } };
 const pendingModelSettings = new Map();
 const badge = new Function("state", "pendingModelSettings", "modelNames", dependencies + "\n" + fnMatch[0] + "\nreturn conversationModelBadge;")(state, pendingModelSettings, {});
-assert.deepEqual(badge({id:"gpt",model:"gpt-6.1-sol"}), {id:"gpt",label:"gpt-6.1-sol",source:"官方 GPT"});
-assert.deepEqual(badge({id:"gemini",model:"gemini:gemini-3.8-flash"}), {id:"gemini",label:"gemini-3.8-flash",source:"反重力"});
-assert.deepEqual(badge({id:"claude",model:"claude:sonnet"}), {id:"claude",label:"claude:sonnet",source:"Claude"});
-assert.deepEqual(badge({id:"active",model:"gpt-old"}), {id:"stellarbit",label:"claude-sonnet",source:"Stellarbit"});
+assert.deepEqual(badge({id:"gpt",model:"gpt-6.1-sol"}), {id:"gpt",label:"6.1 Sol"});
+assert.deepEqual(badge({id:"gemini",model:"gemini:gemini-3.8-flash"}), {id:"gemini",label:"3.8 Flash"});
+assert.deepEqual(badge({id:"claude",model:"claude:sonnet"}), {id:"claude",label:"sonnet"});
+assert.deepEqual(badge({id:"active",model:"gpt-old"}), {id:"stellarbit",label:"Sonnet"});
 pendingModelSettings.set("pending", {model:"stellarbit:gpt-new",startedAt:Date.now()});
 assert.equal(badge({id:"pending",model:"gpt-old"}).label,"gpt-new");
 assert.deepEqual(badge({id:"fallback",provider:"antigravity"}), {id:"gemini",label:"Gemini"});
+assert.ok(!appJs.includes('class="conversation-model-icon"'), "history badge must not render provider icon");
 
 // 3. Verify app.js also has conversationModelBadge and markup
 const legacyAppJs = fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8");

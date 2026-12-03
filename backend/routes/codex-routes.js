@@ -38,8 +38,29 @@ function createCodexRouter({
       ));
       return true;
     }
+    if (url.pathname === "/codex/accounts/new/login/start") {
+      if (!principal.admin) {
+        sendJson(res, 403, { error: "仅管理员可管理 Codex 账号" });
+        return true;
+      }
+      if (req.method !== "POST") {
+        sendJson(res, 405, { error: "请求方式不支持" });
+        return true;
+      }
+      codexAccountService.createAndStartLogin(res);
+      return true;
+    }
+    const codexDeleteMatch = url.pathname.match(/^\/codex\/accounts\/([a-z0-9_-]+)(?:\/delete)?$/);
+    if (codexDeleteMatch && (req.method === "DELETE" || (req.method === "POST" && url.pathname.endsWith("/delete")))) {
+      if (!principal.admin) {
+        sendJson(res, 403, { error: "仅管理员可管理 Codex 账号" });
+        return true;
+      }
+      codexAccountService.deleteAccount(res, codexDeleteMatch[1]);
+      return true;
+    }
     const codexLoginMatch = url.pathname.match(
-      /^\/codex\/accounts\/([a-z0-9-]+)\/login\/(start|status|cancel)$/,
+      /^\/codex\/accounts\/([a-z0-9_-]+)\/login\/(start|status|cancel)$/,
     );
     if (!codexLoginMatch) return false;
     if (!principal.admin) {

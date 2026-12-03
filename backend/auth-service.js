@@ -8,9 +8,23 @@ const { AuthStore } = require("./sqlite-store");
 const ID = /^[a-f0-9-]{36}$/;
 const TOKEN_BYTES = 32;
 const CODEX_PROFILE_IDS = new Set(["default", "xuanyu", "account4", "account5", "antigravity"]);
+const PAIR_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const PAIR_TTL_MS = 15 * 60 * 1000;
 
 function now() { return new Date().toISOString(); }
 function randomToken() { return crypto.randomBytes(TOKEN_BYTES).toString("base64url"); }
+function randomPairCode() {
+  const bytes = crypto.randomBytes(12);
+  let chars = "";
+  for (let i = 0; i < 12; i += 1) {
+    chars += PAIR_ALPHABET[bytes[i] % PAIR_ALPHABET.length];
+  }
+  return `WITT-PAIR-${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8, 12)}`;
+}
+function normalizePairCode(value) {
+  const cleaned = String(value || "").trim().toUpperCase().replace(/[\s_]+/g, "-");
+  return cleaned;
+}
 function hash(value) { return crypto.createHash("sha256").update(value).digest("hex"); }
 function passwordHash(password, salt = crypto.randomBytes(16).toString("base64url")) {
   return { salt, value: crypto.scryptSync(password, salt, 32).toString("base64url") };
@@ -31,6 +45,8 @@ class AuthService {
     this.migrationEnabled = options.migrationEnabled === true;
     this.serverMigrationTargetUrl = String(options.serverMigrationTargetUrl || "").trim().replace(/\/+$/, "");
     this.serverMigrationTokenFile = options.serverMigrationTokenFile || "";
+    this.mergeAccounts = typeof options.mergeAccounts === "function" ? options.mergeAccounts : null;
+    this.getCodexProfileIds = typeof options.getCodexProfileIds === "function" ? options.getCodexProfileIds : null;
     fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     this.file = path.join(this.dir, "auth.json");
     this.store = new AuthStore(this.dir);
@@ -43,9 +59,20 @@ class AuthService {
     catch { return null; }
   }
 
+  activeCodexProfileIds() {
+    const ids = new Set(CODEX_PROFILE_IDS);
+    if (this.getCodexProfileIds) {
+      for (const id of this.getCodexProfileIds() || []) {
+        if (id) ids.add(String(id));
+      }
+    }
+    return [...ids];
+  }
+
   read() {
     const store = this.store.load() || this.readJson() ||
       { version: 1, initializedAt: null, admin: null, invites: [], devices: [] };
+    const activeProfiles = this.activeCodexProfileIds();
     // Legacy records and future policy writes must obey the same member permissions.
     for (const device of store.devices) {
       Object.assign(device, { admin: true, canInvite: true, fullServerAccess: true });
@@ -54,7 +81,7 @@ class AuthService {
     const policies = Object.values(store.userPolicies || {});
     if (store.defaultUserPolicy) policies.push(store.defaultUserPolicy);
     for (const policy of policies) {
-      Object.assign(policy, { codexProfiles: [...CODEX_PROFILE_IDS], canInvite: true,
+      Object.assign(policy, { codexProfiles: [...activeProfiles], canInvite: true,
         unrestrictedModels: true, fullServerAccess: true });
     }
     return store;
@@ -121,7 +148,7 @@ class AuthService {
       fullServerAccess: true,
       label: device.label,
       // All authenticated members share the same administrator capabilities.
-      codexProfiles: [...CODEX_PROFILE_IDS],
+      codexProfiles: this.activeCodexProfileIds(),
       unrestrictedModels: true,
     };
   }
@@ -132,15 +159,16 @@ class AuthService {
     if (!store.devices.some((device) => device.userId === userId)) {
       throw new Error("用户不存在");
     }
+    const activeProfiles = new Set(this.activeCodexProfileIds());
     const profiles = Array.isArray(input.codexProfiles)
       ? [...new Set(input.codexProfiles.map(String))]
-        .filter((item) => CODEX_PROFILE_IDS.has(item))
+        .filter((item) => activeProfiles.has(item))
       : [];
     if (!profiles.length) throw new Error("至少需要允许一个 Codex 账号");
     store.userPolicies = store.userPolicies || {};
     store.userPolicies[userId] = {
       ...store.userPolicies[userId],
-      codexProfiles: [...CODEX_PROFILE_IDS],
+      codexProfiles: [...activeProfiles],
       canInvite: true,
       unrestrictedModels: true,
       updatedAt: now(),
@@ -154,6 +182,7 @@ class AuthService {
     const deviceId = String(input?.deviceId || "");
     if (!code || !ID.test(deviceId)) throw new Error("邀请码或设备编号无效");
     if (code.startsWith("WITT-MOVE-")) return this.claimMigration(input);
+    if (normalizePairCode(code).startsWith("WITT-PAIR-")) return this.activateWithPairCode(input);
     const store = this.read();
     const invite = store.invites.find((item) => item.code === code);
     if (!invite || invite.disabled || (invite.expiresAt && Date.parse(invite.expiresAt) <= Date.now()) || invite.usedDevices >= invite.maxDevices) {
@@ -165,11 +194,272 @@ class AuthService {
       existing.tokenHash = hash(token); existing.lastSeenAt = now(); this.write(store);
       return { token, device: existing };
     }
-    if (existing) throw new Error("该设备已绑定其他用户，请先在管理端移除");
+    if (existing && !existing.disabled) throw new Error("该设备已绑定其他用户，请先在管理端移除");
     const token = randomToken();
+    if (existing && existing.disabled) {
+      Object.assign(existing, {
+        userId: invite.userId,
+        inviteId: invite.id,
+        label: String(input.deviceName || existing.label || "未命名设备").slice(0, 48),
+        admin: true,
+        canInvite: true,
+        fullServerAccess: true,
+        disabled: false,
+        disabledAt: null,
+        tokenHash: hash(token),
+        lastSeenAt: now(),
+      });
+      invite.usedDevices += 1;
+      this.write(store);
+      return { token, device: existing };
+    }
     const device = { id: deviceId, userId: invite.userId, inviteId: invite.id, label: String(input.deviceName || "未命名设备").slice(0, 48), admin: true, canInvite: true, fullServerAccess: true, disabled: false, tokenHash: hash(token), createdAt: now(), lastSeenAt: now() };
     store.devices.push(device); invite.usedDevices += 1; this.write(store);
     return { token, device };
+  }
+
+  getOrCreatePairCode(principal, { rotate = false, label = "" } = {}) {
+    if (!principal?.userId || !ID.test(String(principal.userId))) {
+      throw new Error("请先登录 Witt 账号");
+    }
+    const store = this.read();
+    store.userSyncCodes = store.userSyncCodes && typeof store.userSyncCodes === "object"
+      ? store.userSyncCodes : {};
+    const existing = store.userSyncCodes[principal.userId];
+    if (existing && !rotate && existing.code && existing.codeHash) {
+      return {
+        id: existing.id,
+        code: existing.code,
+        label: existing.label || "固定同步码",
+        permanent: true,
+        reusable: true,
+        createdAt: existing.createdAt,
+        updatedAt: existing.updatedAt || existing.createdAt,
+        useCount: Number(existing.useCount || 0),
+        lastUsedAt: existing.lastUsedAt || null,
+      };
+    }
+    const code = randomPairCode();
+    const timestamp = now();
+    const record = {
+      id: crypto.randomUUID(),
+      code,
+      codeHash: hash(code),
+      userId: principal.userId,
+      issuerDeviceId: principal.deviceId || null,
+      label: String(label || principal.label || "固定同步码").slice(0, 48),
+      permanent: true,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      useCount: 0,
+      lastUsedAt: null,
+    };
+    store.userSyncCodes[principal.userId] = record;
+    this.write(store);
+    return {
+      id: record.id,
+      code: record.code,
+      label: record.label,
+      permanent: true,
+      reusable: true,
+      createdAt: record.createdAt,
+      updatedAt: record.updatedAt,
+      useCount: 0,
+      lastUsedAt: null,
+    };
+  }
+
+  createPairCode(principal, input = {}) {
+    return this.getOrCreatePairCode(principal, {
+      rotate: Boolean(input?.rotate),
+      label: input?.label || "",
+    });
+  }
+
+  findValidPairRecord(store, rawCode) {
+    const normalized = normalizePairCode(rawCode);
+    if (!/^WITT-PAIR-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(normalized)) return null;
+    const codeHash = hash(normalized);
+    // 1. Check permanent reusable per-user sync codes first.
+    const syncCodes = store.userSyncCodes && typeof store.userSyncCodes === "object"
+      ? Object.values(store.userSyncCodes) : [];
+    const permanentMatch = syncCodes.find((item) => item && item.codeHash === codeHash && ID.test(String(item.userId || "")));
+    if (permanentMatch) {
+      return { ...permanentMatch, permanent: true };
+    }
+    // 2. Fallback to any legacy unexpired one-time pairing codes.
+    const nowMs = Date.now();
+    return (store.pairingCodes || []).find((item) =>
+      item.codeHash === codeHash && !item.usedAt && Date.parse(item.expiresAt) > nowMs) || null;
+  }
+
+  recordPairUsage(store, pair, deviceId) {
+    if (!pair) return;
+    const ts = now();
+    if (pair.permanent) {
+      const target = store.userSyncCodes?.[pair.userId];
+      if (target && target.id === pair.id) {
+        target.useCount = Number(target.useCount || 0) + 1;
+        target.lastUsedAt = ts;
+        target.lastUsedByDeviceId = deviceId || null;
+      }
+      return;
+    }
+    const legacy = (store.pairingCodes || []).find((item) => item.id === pair.id);
+    if (legacy) {
+      legacy.usedAt = ts;
+      legacy.usedByDeviceId = deviceId || null;
+    }
+  }
+
+  activateWithPairCode(input) {
+    const deviceId = String(input?.deviceId || "");
+    if (!ID.test(deviceId)) throw new Error("设备编号无效");
+    const store = this.read();
+    const pair = this.findValidPairRecord(store, input?.inviteCode || input?.pairCode);
+    if (!pair) throw new Error("同步码无效或已被重置，请在已登录端查看最新同步码");
+    const token = randomToken();
+    const label = String(input?.deviceName || "新同步设备").slice(0, 48);
+    let device = store.devices.find((item) => item.id === deviceId);
+    if (device && !device.disabled && device.userId !== pair.userId) {
+      throw new Error("该设备已登录其他账号，请先在设置中使用“加入已有账号”合并或退出后再绑定");
+    }
+    if (device) {
+      Object.assign(device, {
+        userId: pair.userId,
+        label,
+        admin: true,
+        canInvite: true,
+        fullServerAccess: true,
+        disabled: false,
+        disabledAt: null,
+        tokenHash: hash(token),
+        lastSeenAt: now(),
+        pairedVia: pair.id,
+      });
+    } else {
+      device = {
+        id: deviceId,
+        userId: pair.userId,
+        inviteId: null,
+        pairedVia: pair.id,
+        label,
+        admin: true,
+        canInvite: true,
+        fullServerAccess: true,
+        disabled: false,
+        tokenHash: hash(token),
+        createdAt: now(),
+        lastSeenAt: now(),
+      };
+      store.devices.push(device);
+    }
+    this.recordPairUsage(store, pair, device.id);
+    this.write(store);
+    return { token, device, paired: true };
+  }
+
+  joinWithPairCode(principal, input = {}) {
+    if (!principal?.userId || !ID.test(String(principal.userId)) || !ID.test(String(principal.deviceId || ""))) {
+      throw new Error("请先登录当前设备");
+    }
+    const store = this.read();
+    const pair = this.findValidPairRecord(store, input?.pairCode || input?.code);
+    if (!pair) throw new Error("同步码无效或已被重置，请在主账号端查看最新同步码");
+
+    const sourceUserId = principal.userId;
+    const targetUserId = pair.userId;
+    const mergeData = input?.mergeData !== false;
+
+    if (sourceUserId === targetUserId) {
+      const currentDevice = store.devices.find((item) => item.id === principal.deviceId);
+      this.recordPairUsage(store, pair, principal.deviceId);
+      this.write(store);
+      return {
+        alreadySameAccount: true,
+        device: currentDevice ? this.publicDevice(currentDevice) : null,
+        merged: null,
+      };
+    }
+
+    let merged = null;
+    if (mergeData && this.mergeAccounts) {
+      merged = this.mergeAccounts({
+        sourceUserId,
+        targetUserId,
+        moveDevices: input?.moveAllDevices !== false,
+        sourceDeviceIds: input?.moveAllDevices === false ? [principal.deviceId] : null,
+      });
+    }
+
+    // Re-read store because mergeAccounts may have moved devices and written auth state.
+    const latest = this.read();
+    this.recordPairUsage(latest, pair, principal.deviceId);
+    const device = latest.devices.find((item) => item.id === principal.deviceId && !item.disabled);
+    if (!device) throw new Error("当前设备状态异常，请刷新后重试");
+    const newToken = randomToken();
+    device.mergedFromUserId = device.mergedFromUserId || sourceUserId;
+    device.userId = targetUserId;
+    device.pairedVia = pair.id;
+    device.tokenHash = hash(newToken);
+    device.lastSeenAt = now();
+    if (input?.deviceName) device.label = String(input.deviceName).slice(0, 48);
+    this.write(latest);
+
+    return {
+      alreadySameAccount: false,
+      token: newToken,
+      device,
+      merged,
+    };
+  }
+
+  logoutDevice(principal) {
+    if (!principal?.deviceId || !ID.test(String(principal.deviceId))) return null;
+    const store = this.read();
+    const device = store.devices.find((item) => item.id === principal.deviceId && item.userId === principal.userId);
+    if (!device) return null;
+    device.disabled = true;
+    device.disabledAt = now();
+    device.loggedOutAt = now();
+    device.tokenHash = hash(randomToken());
+    this.write(store);
+    return this.publicDevice(device);
+  }
+
+  myDevices(principal) {
+    if (!principal?.userId) return [];
+    const store = this.read();
+    return (store.devices || [])
+      .filter((item) => !item.disabled && item.userId === principal.userId)
+      .map((item) => ({
+        ...this.publicDevice(item),
+        isCurrent: item.id === principal.deviceId,
+      }));
+  }
+
+  disableMyDevice(principal, deviceId) {
+    if (!principal?.userId || !ID.test(String(deviceId || ""))) throw new Error("设备编号无效");
+    const store = this.read();
+    const device = store.devices.find((item) => item.id === deviceId && item.userId === principal.userId);
+    if (!device) return null;
+    device.disabled = true;
+    device.disabledAt = now();
+    device.tokenHash = hash(randomToken());
+    this.write(store);
+    return this.publicDevice(device);
+  }
+
+  setMyDeviceNote(principal, deviceId, note) {
+    if (!principal?.userId || !ID.test(String(deviceId || ""))) throw new Error("设备编号无效");
+    if (typeof note !== "string" || note.length > 200) throw new Error("备注最多 200 个字符");
+    const store = this.read();
+    const device = store.devices.find((item) => item.id === deviceId && item.userId === principal.userId);
+    if (!device) return null;
+    device.note = note.trim();
+    device.noteUpdatedAt = now();
+    this.write(store);
+    return this.publicDevice(device);
   }
 
   migrationsEnabled() { return this.migrationEnabled && !this.read().migrationClosedAt; }
@@ -398,10 +688,114 @@ class AuthService {
           req.headers["x-witt-client"] !== "browser") {
         try { migrationOffer = this.issueMigration(principal); } catch { /* Rate limited or unavailable. */ }
       }
+      const syncedDeviceCount = principal?.userId ? this.myDevices(principal).length : 0;
       this.sendJson(res, 200, { initialized: this.initialized(), authenticated: Boolean(principal), principal: principal || null,
+        syncedDeviceCount,
         migrationSupported: this.migrationsEnabled(), migrationOffer, migration: this.migrationsEnabled() ? this.migrationStatus(principal?.deviceId) : null,
         serverMigration: this.serverMigrationTargetUrl ? { targetUrl: `${this.serverMigrationTargetUrl}/vault/index.html` } : null,
         bootstrapEligible: this.bootstrapEligible(legacyAuthorized) }, { "Cache-Control": "no-store" }); return true;
+    }
+    if ((req.method === "GET" || req.method === "POST") && (url.pathname === "/auth/pair-code" ||
+        (url.pathname === "/chat/projects" && url.searchParams?.get("view") === "pair-code"))) {
+      if (!principal?.userId) { this.sendJson(res, 401, { error: "请先登录 Witt" }); return true; }
+      if (req.method === "GET") {
+        try {
+          const pair = this.getOrCreatePairCode(principal, { rotate: false });
+          this.sendJson(res, 200, { pair }, { "Cache-Control": "no-store" });
+        } catch (err) {
+          this.sendJson(res, 400, { error: err.message || "无法读取固定同步码" });
+        }
+        return true;
+      }
+      this.readJsonBody(req, 8 * 1024, (error, body) => {
+        try {
+          if (error) throw error;
+          const pair = this.getOrCreatePairCode(principal, {
+            rotate: Boolean(body?.rotate),
+            label: body?.label || "",
+          });
+          this.sendJson(res, body?.rotate ? 201 : 200, { pair }, { "Cache-Control": "no-store" });
+        } catch (err) {
+          this.sendJson(res, 400, { error: err.message || "无法生成固定同步码" });
+        }
+      });
+      return true;
+    }
+    if (req.method === "POST" && url.pathname === "/auth/pair-join") {
+      if (!principal?.userId) { this.sendJson(res, 401, { error: "请先登录当前设备" }); return true; }
+      this.readJsonBody(req, 8 * 1024, (error, body) => {
+        try {
+          if (error) throw error;
+          const result = this.joinWithPairCode(principal, body || {});
+          const browser = req.headers["x-witt-client"] === "browser";
+          const headers = { "Cache-Control": "no-store" };
+          if (browser && result.token) {
+            headers["Set-Cookie"] = `witt_session=${encodeURIComponent(result.token)}; Path=/vault-api/; Max-Age=31536000; HttpOnly; Secure; SameSite=Strict`;
+          }
+          this.sendJson(res, 200, {
+            alreadySameAccount: Boolean(result.alreadySameAccount),
+            ...(!browser && result.token ? { token: result.token } : {}),
+            principal: result.device ? this.publicDevice(result.device) : null,
+            merged: result.merged || null,
+          }, headers);
+        } catch (err) {
+          this.sendJson(res, 400, { error: err.message || "多端绑定失败" });
+        }
+      });
+      return true;
+    }
+    if (req.method === "POST" && url.pathname === "/auth/logout") {
+      const browser = req.headers["x-witt-client"] === "browser";
+      const headers = { "Cache-Control": "no-store" };
+      if (browser) {
+        headers["Set-Cookie"] = "witt_session=; Path=/vault-api/; Max-Age=0; HttpOnly; Secure; SameSite=Strict";
+      }
+      if (principal?.deviceId) {
+        try { this.logoutDevice(principal); } catch {}
+      }
+      this.sendJson(res, 200, { ok: true }, headers);
+      return true;
+    }
+    if (req.method === "GET" && (url.pathname === "/auth/my-devices" ||
+        (url.pathname === "/chat/projects" && url.searchParams?.get("view") === "my-devices"))) {
+      if (!principal?.userId) { this.sendJson(res, 401, { error: "请先登录 Witt" }); return true; }
+      this.sendJson(res, 200, {
+        userId: principal.userId,
+        currentDeviceId: principal.deviceId || null,
+        devices: this.myDevices(principal),
+      }, { "Cache-Control": "no-store" });
+      return true;
+    }
+    const myDisableMatch = url.pathname.match(/^\/auth\/my-devices\/([a-f0-9-]{36})\/disable$/);
+    const nativeMyDisable = url.pathname === "/chat/projects" && url.searchParams?.get("view") === "my-device-disable";
+    if (req.method === "POST" && (myDisableMatch || nativeMyDisable)) {
+      if (!principal?.userId) { this.sendJson(res, 401, { error: "请先登录 Witt" }); return true; }
+      const id = myDisableMatch?.[1] || url.searchParams.get("deviceId");
+      try {
+        const device = this.disableMyDevice(principal, id);
+        if (!device) { this.sendJson(res, 404, { error: "设备不存在或不属于当前账号" }); return true; }
+        this.sendJson(res, 200, { device }, { "Cache-Control": "no-store" });
+      } catch (err) {
+        this.sendJson(res, 400, { error: err.message || "无法下线该设备" });
+      }
+      return true;
+    }
+    const myNoteMatch = url.pathname.match(/^\/auth\/my-devices\/([a-f0-9-]{36})\/note$/);
+    const nativeMyNote = url.pathname === "/chat/projects" && url.searchParams?.get("view") === "my-device-note";
+    if (req.method === "PATCH" && (myNoteMatch || nativeMyNote)) {
+      if (!principal?.userId) { this.sendJson(res, 401, { error: "请先登录 Witt" }); return true; }
+      const id = myNoteMatch?.[1] || url.searchParams.get("deviceId");
+      this.readJsonBody(req, 8 * 1024, (error, body) => {
+        try {
+          if (error) throw error;
+          const device = this.setMyDeviceNote(principal, id, body?.note);
+          if (!device) { this.sendJson(res, 404, { error: "设备不存在或不属于当前账号" }); return true; }
+          this.sendJson(res, 200, { device }, { "Cache-Control": "no-store" });
+        } catch (err) {
+          this.sendJson(res, 400, { error: err.message || "备注保存失败" });
+        }
+      });
+      return true;
     }
     if (req.method === "POST" && url.pathname === "/auth/activate") {
       this.readJsonBody(req, 8 * 1024, (error, body) => {
@@ -446,7 +840,16 @@ class AuthService {
     }
     if (!principal?.admin) return false;
     if (req.method === "GET" && url.pathname === "/admin/invites") { this.sendJson(res, 200, { invites: this.read().invites.map((item) => this.publicInvite(item)) }); return true; }
-    if (req.method === "GET" && url.pathname === "/admin/devices") { this.sendJson(res, 200, { devices: this.read().devices.filter((item) => !item.disabled).map((item) => this.publicDevice(item)) }); return true; }
+    if (req.method === "GET" && url.pathname === "/admin/devices") {
+      this.sendJson(res, 200, {
+        devices: this.read().devices.filter((item) => !item.disabled).map((item) => ({
+          ...this.publicDevice(item),
+          sameAccount: item.userId === principal.userId,
+          isCurrent: item.id === principal.deviceId,
+        })),
+      });
+      return true;
+    }
     if (req.method === "POST" && url.pathname === "/admin/invites") {
       if (principal.canInvite === false) { this.sendJson(res, 403, { error: "此账号没有邀请用户的权限" }); return true; }
       this.readJsonBody(req, 8 * 1024, (error, body) => { try { if (error) throw error; if (String(body?.label || "").startsWith("WITT-RECOVERY:")) {

@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { execFile } = require("node:child_process");
-const { CodemagicAndroidBuilder } = require("./codemagic-android-builder");
+const { GitHubAndroidBuilder } = require("./github-android-builder");
 const { promisify } = require("node:util");
 
 const execFileAsync = promisify(execFile);
@@ -25,7 +25,7 @@ const IOS_BUNDLE_ID = "com.xuanyu.ios";
 const GITHUB_REPO = "LeoWilson-Ben/Flutter-app";
 const GITHUB_SSH_URL = `git@github.com:${GITHUB_REPO}.git`;
 const SSH_KEY_PATH = "/root/.ssh/github_ed25519";
-const codemagicBuilder = new CodemagicAndroidBuilder();
+const githubBuilder = new GitHubAndroidBuilder({ repo: GITHUB_REPO });
 const MAX_RETAINED_APKS = 2;
 
 fs.mkdirSync(RELEASES_DIR, { recursive: true });
@@ -61,7 +61,7 @@ const defaultState = {
   durationSeconds: 186,
   error: null,
   artifact: "/releases/aaf4e4b62908ffc4f555cefbc31318f21774cdb2/app-release.apk",
-  buildProgress: { percent: 100, stage: "Codemagic 构建服务已就绪" },
+  buildProgress: { percent: 100, stage: "GitHub Actions 构建服务已就绪" },
   releases: [],
   ios: {
     lastSyncAt: null,
@@ -72,7 +72,7 @@ const defaultState = {
 };
 
 let state = { ...defaultState, ...readJson(STATE_FILE, {}) };
-if (state.status === "building" && !state.codemagicBuildId) {
+if (state.status === "building" && !state.githubRunId) {
   state.status = "idle";
   state.buildingCommit = null;
   state.buildingCommitMessage = null;
@@ -258,17 +258,20 @@ async function syncReleasesWithGit() {
 }
 
 async function queryBuilderInstance() {
-  return { name: "Codemagic · macOS M2", provider: "codemagic",
-    state: state.status === "building" ? (state.codemagicStage || "queued") : "ready",
-    buildId: state.codemagicBuildId || null,
-    runUrl: state.codemagicBuildId ? `https://codemagic.io/app/${codemagicBuilder.config().appId}/build/${state.codemagicBuildId}` : null,
-    autoStop: false };
+  return {
+    name: "GitHub Actions · ubuntu-24.04",
+    provider: "github-actions",
+    state: state.status === "building" ? (state.githubStage || "queued") : "ready",
+    runId: state.githubRunId || null,
+    runUrl: state.githubRunId ? `https://github.com/${GITHUB_REPO}/actions/runs/${state.githubRunId}` : null,
+    autoStop: false,
+  };
 }
 
 async function stopBuilderInstance() {
-  if (state.status === "building" && state.codemagicBuildId) {
-    await codemagicBuilder.cancel(state.codemagicBuildId);
-    appendLog("已请求取消 Codemagic 构建");
+  if (state.status === "building" && state.githubRunId) {
+    await githubBuilder.cancel(state.githubRunId);
+    appendLog("已请求取消 GitHub Actions 构建");
   }
 }
 
@@ -505,71 +508,86 @@ async function runAndroidBuild(targetCommit, targetMessage, triggerReason = "手
   if (!/^[a-f0-9]{40}$/.test(targetCommit || "")) throw Error("无效源码提交");
   buildInFlight = (async () => {
     const startMs = resume ? Date.parse(state.startedAt) : Date.now();
-    const requestId = resume ? state.codemagicRequestId : crypto.randomUUID();
+    const requestId = resume ? state.githubRequestId : crypto.randomUUID();
     if (!resume) Object.assign(state, { status: "building", buildingCommit: targetCommit,
       buildingCommitMessage: targetMessage, startedAt: new Date(startMs).toISOString(),
-      codemagicBuildId: null, codemagicRequestId: requestId, error: null,
-      lastAttemptedCommit: targetCommit, codemagicStage: "queued",
-      buildProgress: { percent: 5, stage: "正在提交 Codemagic 构建任务…" } });
+      githubRunId: null, githubRequestId: requestId, error: null,
+      lastAttemptedCommit: targetCommit, githubStage: "queued",
+      buildProgress: { percent: 5, stage: "正在提交 GitHub Actions 构建任务…" } });
     saveState();
-    appendLog(`=== ${resume ? "恢复跟踪" : "开始"} Codemagic Android 构建 (${targetCommit.slice(0, 8)}) · ${triggerReason} ===`);
+    appendLog(`=== ${resume ? "恢复跟踪" : "开始"} GitHub Actions Android 构建 (${targetCommit.slice(0, 8)}) · ${triggerReason} ===`);
     try {
       if (!resume) {
-        state.codemagicBuildId = await codemagicBuilder.start(targetCommit, requestId);
-        saveState();
-      }
-      const buildId = state.codemagicBuildId;
-      let build, lastStage = "", previousLogs = "";
-      const labels = { initializing: "正在初始化", queued: "等待免费运行器", waiting: "等待免费运行器",
-        preparing: "正在准备 macOS M2 构建机", fetching: "正在拉取玄遇源码",
-        testing: "正在验证源码", building: "正在编译并签名 APK", publishing: "正在保存构建产物", finishing: "正在清理临时环境" };
-      const progress = { initializing: 5, queued: 8, waiting: 8, preparing: 12, fetching: 20, testing: 30,
-        building: 55, publishing: 90, finishing: 94 };
-      // Free runners can queue; there is still a 55 minute compilation timeout in YAML.
-      for (let n = 0; n < 720; n++) {
-        try { build = await codemagicBuilder.read(buildId); }
-        catch (e) { if (n < 4 && /404/.test(e.message)) { await new Promise(r => setTimeout(r, 10000)); continue; } throw e; }
-        if (["finished", "failed", "canceled", "timeout", "skipped"].includes(build.status)) break;
-        const actions = await codemagicBuilder.actions(buildId);
-        const active = actions.find(a => a.started_at && !a.finished_at);
-        const stage = `Codemagic：${labels[build.status] || build.status}${active?.name ? " · " + active.name : ""}`;
-        state.codemagicStage = ["queued", "waiting", "initializing"].includes(build.status) ? "queued" : "running";
-        state.buildProgress = { percent: progress[build.status] || 15, stage };
-        if (stage !== lastStage) { appendLog(stage); lastStage = stage; }
-        if (n % 4 === 0 && !["initializing", "queued", "waiting"].includes(build.status)) {
-          try {
-            const currentLogs = await codemagicBuilder.logs(buildId);
-            if (currentLogs && currentLogs !== previousLogs) {
-              appendLog(currentLogs.startsWith(previousLogs) ? currentLogs.slice(previousLogs.length) : currentLogs);
-              previousLogs = currentLogs;
-            }
-          } catch { /* Keep following the build when logs are temporarily unavailable. */ }
+        const dispatched = await githubBuilder.dispatch(targetCommit, requestId);
+        let runId = dispatched?.workflow_run_id || null;
+        if (!runId) {
+          for (let attempt = 0; attempt < 15 && !runId; attempt++) {
+            await new Promise(r => setTimeout(r, 4000));
+            const found = await githubBuilder.findRun(requestId);
+            if (found?.id) runId = found.id;
+          }
         }
+        if (!runId) throw Error("已触发 GitHub Actions，但未能在预期时间内定位到运行任务");
+        state.githubRunId = runId;
+        saveState();
+        appendLog(`GitHub Actions 任务已创建：https://github.com/${GITHUB_REPO}/actions/runs/${runId}`);
+      }
+      const runId = state.githubRunId;
+      let run = null, lastStage = "";
+      const stepProgress = (name = "") => {
+        if (/Free runner disk/i.test(name)) return 10;
+        if (/Check out/i.test(name)) return 16;
+        if (/Java/i.test(name)) return 22;
+        if (/Flutter/i.test(name)) return 30;
+        if (/Gradle cache/i.test(name)) return 40;
+        if (/signing/i.test(name)) return 48;
+        if (/Build and verify/i.test(name)) return 68;
+        if (/Upload signed APK/i.test(name)) return 92;
+        return 25;
+      };
+      for (let n = 0; n < 300; n++) {
+        run = await githubBuilder.run(runId);
+        if (run.status === "completed") break;
+        let activeStep = "";
+        try {
+          const jobs = await githubBuilder.jobs(runId);
+          const active = jobs.flatMap(j => j.steps || []).find(s => s.status === "in_progress");
+          activeStep = active?.name || "";
+        } catch { /* Keep polling if jobs endpoint transiently fails. */ }
+        const statusLabel = run.status === "in_progress" ? "构建中" : "排队中";
+        const stage = `GitHub Actions：${statusLabel}${activeStep ? " · " + activeStep : ""}`;
+        state.githubStage = run.status === "in_progress" ? "running" : "queued";
+        state.buildProgress = {
+          percent: run.status === "in_progress" ? stepProgress(activeStep) : 8,
+          stage,
+        };
+        if (stage !== lastStage) { appendLog(stage); lastStage = stage; }
         saveState();
         await new Promise(r => setTimeout(r, 15000));
       }
-      if (build?.status !== "finished") {
-        try { appendLog(await codemagicBuilder.logs(buildId)); } catch {}
-        throw Error(`Codemagic 构建未完成 (${build?.status || "unknown"})，任务 ${buildId}`);
+      if (run?.status !== "completed" || run?.conclusion !== "success") {
+        const logs = await githubBuilder.failureLogs(runId, BUILD_DIR);
+        if (logs) appendLog(logs);
+        throw Error(`GitHub Actions 构建未成功 (${run?.conclusion || run?.status || "unknown"})，任务 ${runId}`);
       }
       state.buildProgress = { percent: 96, stage: "正在回传 APK 并核验正式签名、版本和 SHA-256…" };
       saveState();
       const destination = path.join(RELEASES_DIR, targetCommit);
-      const metadata = await codemagicBuilder.receive(build, { commit: targetCommit, requestId }, destination);
+      const metadata = await githubBuilder.receive(runId, { commit: targetCommit, requestId }, destination);
       fs.copyFileSync(path.join(destination, "app-release.apk"), path.join(BUILD_DIR, "Xuanyu-app-release.apk"));
       Object.assign(state, { status: "success", buildingCommit: null, buildingCommitMessage: null,
         lastSuccessfulCommit: targetCommit, lastSuccessfulCommitMessage: targetMessage,
         artifact: `/releases/${targetCommit}/app-release.apk`, artifactUpdatedAt: new Date().toISOString(),
         durationSeconds: Math.max(1, Math.round((Date.now() - startMs) / 1000)), error: null,
-        codemagicStage: "ready", buildProgress: { percent: 100, stage: "Codemagic 构建完成 · APK 已验证并可下载" } });
+        githubStage: "ready", buildProgress: { percent: 100, stage: "GitHub Actions 构建完成 · APK 已验证并可下载" } });
       saveState();
       await syncReleasesWithGit();
-      appendLog(`=== Codemagic 构建成功 · ${metadata.versionName} (${metadata.versionCode}) · 签名与 SHA-256 校验通过 ===`);
+      appendLog(`=== GitHub Actions 构建成功 · ${metadata.versionName} (${metadata.versionCode}) · 签名与 SHA-256 校验通过 ===`);
     } catch (e) {
       Object.assign(state, { status: "failed", buildingCommit: null, buildingCommitMessage: null,
-        error: e.message || "Codemagic 构建失败", codemagicStage: "ready",
+        error: e.message || "GitHub Actions 构建失败", githubStage: "ready",
         buildProgress: { percent: 0, stage: `构建失败：${e.message}` } });
-      saveState(); appendLog(`=== Codemagic 构建失败：${state.error} ===`);
+      saveState(); appendLog(`=== GitHub Actions 构建失败：${state.error} ===`);
     } finally { buildInFlight = null; }
   })();
   return buildInFlight;
@@ -635,7 +653,7 @@ function readBody(req, callback) {
 }
 
 // Resume monitoring after service restarts, without starting duplicate paid/free jobs.
-if (state.status === "building" && state.codemagicBuildId && state.buildingCommit) {
+if (state.status === "building" && state.githubRunId && state.buildingCommit) {
   void runAndroidBuild(state.buildingCommit, state.buildingCommitMessage, "服务重启后恢复跟踪", true);
 }
 void syncReleasesWithGit();
@@ -733,14 +751,14 @@ http
           fullName: GITHUB_REPO,
           branch: "master",
           sshConnected: true,
-          buildProvider: "codemagic",
+          buildProvider: "github-actions",
           lastCheckAt: state.lastCheckAt,
           pollIntervalSeconds: 45,
         },
         android: {
           status: state.status === "idle" && state.lastSuccessfulCommit ? "success" : state.status,
           progress: state.status === "building" ? (state.buildProgress?.percent || 15) : 100,
-          stage: state.buildProgress?.stage || "Codemagic 构建服务已就绪",
+          stage: state.buildProgress?.stage || "GitHub Actions 构建服务已就绪",
           latestCommit: state.latestCommit,
           latestCommitMessage: state.latestCommitMessage,
           latestCommitAt: state.latestCommitAt,
@@ -782,7 +800,7 @@ http
         void runAndroidBuild(commitObj.commit, commitObj.message, "手动触发构建");
         sendJson(res, 202, {
           ok: true,
-          message: "已提交 Codemagic 免费构建，验证完成后可在这里下载 APK",
+          message: "已提交 GitHub Actions 构建，验证完成后可在这里下载 APK",
           commit: commitObj.commit,
         });
       });

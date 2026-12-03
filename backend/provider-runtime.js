@@ -40,7 +40,7 @@ class ProviderRuntime{
  client(profile){let client=this.clients.get(profile.id);if(!client){client=new CliAgentClient(this,profile);this.clients.set(profile.id,client);}return client;}
 }
 class CliAgentClient extends EventEmitter{
- constructor(runtime,profile){super();this.runtime=runtime;this.profile=profile;this.provider=profile.provider;this.closed=false;this.sessions=new Map();this.runs=new Map();this.pendingRequests=new Map();this.setMaxListeners(0);}
+ constructor(runtime,profile){super();this.runtime=runtime;this.profile=profile;this.provider=profile.provider;this.closed=false;this.sessions=new Map();this.runs=new Map();this.pendingRequests=new Map();this.warmProcs=new Map();this.warmIdleMs=1_800_000;this.setMaxListeners(0);}
  async start(){}
  sessionDir(){const dir=path.join(this.runtime.home(this.provider),'witt-sessions');fs.mkdirSync(dir,{recursive:true,mode:0o700});return dir;}
  loadSession(id){if(!/^[a-f0-9-]{36}$/.test(id||''))throw Error('会话编号无效');let s=this.sessions.get(id);if(!s){try{s=JSON.parse(fs.readFileSync(path.join(this.sessionDir(),id+'.json'),'utf8'));}catch{throw Error('这个账号的会话上下文不可用，请新建对话');}this.sessions.set(id,s);}return s;}
@@ -58,10 +58,10 @@ class CliAgentClient extends EventEmitter{
   if(method==='turn/start'){
    if(!(await this.runtime.service(this.provider).account(this.runtime.owner)).authenticated)throw Error('请先登录对应账号');
    if(!this.runtime.allowed(args.model,this.profile))throw Error('该账号的模型不可用，请刷新模型列表');
-   const id=crypto.randomUUID(),s=this.loadSession(args.threadId),run={id,threadId:s.id,session:s,args,stopped:false,settled:false,pending:[],part:0,expectedResults:0,completedResults:0,stdinOpen:false,stepTexts:new Map(),askedSteps:new Set(),awaitingAskQuestion:false,lastMessageItemId:null,lastMessageText:''};this.runs.set(id,run);
+   const id=crypto.randomUUID(),s=this.loadSession(args.threadId),run={id,threadId:s.id,session:s,args,stopped:false,settled:false,pending:[],part:0,expectedResults:0,completedResults:0,stdinOpen:false,stepTexts:new Map(),reasoningTexts:new Map(),askedSteps:new Set(),awaitingAskQuestion:false,lastMessageItemId:null,lastMessageText:''};this.runs.set(id,run);
    setImmediate(()=>this.launch(run,args.input));return {turn:{id}};
   }
-  if(method==='turn/interrupt'){const run=this.runs.get(args.turnId)||[...this.runs.values()].find(r=>r.threadId===args.threadId);if(run){run.stopped=true;run.stdinOpen=false;this.kill(run);this.finish(run,'interrupted','');}return {};}
+  if(method==='turn/interrupt'){const run=this.runs.get(args.turnId)||[...this.runs.values()].find(r=>r.threadId===args.threadId);if(run){run.stopped=true;run.stdinOpen=false;this.retireWarm(run.threadId,true);this.kill(run);this.finish(run,'interrupted','');}return {};}
   if(method==='turn/steer'){
    const run=[...this.runs.values()].find(r=>r.threadId===args.threadId&&!r.settled&&!r.stopped);
    if(!run)throw Error('no active turn');
@@ -82,37 +82,110 @@ class CliAgentClient extends EventEmitter{
  }
  notify(run,method,data){this.emit('notification',method,{threadId:run.threadId,turnId:run.id,...data});}
  inputText(input){return (input||[]).map(item=>item.type==='text'?item.text:item.type==='localImage'?`附件图片：${item.path}`:'').filter(Boolean).join('\n');}
+ retireWarm(threadId,forceKill=false){
+  const proc=this.warmProcs.get(threadId);
+  if(!proc)return;
+  this.warmProcs.delete(threadId);
+  if(proc.idleTimer){clearTimeout(proc.idleTimer);proc.idleTimer=null;}
+  proc.activeRun=null;
+  try{proc.child?.stdin?.end();}catch{}
+  if(forceKill&&proc.child){
+   try{process.kill(-proc.child.pid,'SIGTERM');}catch{try{proc.child.kill();}catch{}}
+  }
+ }
+ parkWarm(run){
+  const proc=run.warm;
+  if(!proc||this.warmIdleMs<=0||this.closed||proc.child.killed||proc.child.exitCode!=null||!proc.child.stdin?.writable){
+   this.retireWarm(run.threadId,false);
+   try{run.child?.stdin?.end();}catch{}
+   return;
+  }
+  proc.activeRun=null;
+  proc.lastUsedAt=Date.now();
+  if(proc.idleTimer)clearTimeout(proc.idleTimer);
+  proc.idleTimer=setTimeout(()=>this.retireWarm(run.threadId,false),this.warmIdleMs);
+  proc.idleTimer.unref?.();
+  // Cap idle warm processes to 2 so memory stays tiny
+  const idle=[...this.warmProcs.entries()].filter(([,p])=>!p.activeRun).sort((a,b)=>a[1].lastUsedAt-b[1].lastUsedAt);
+  while(idle.length>2){const [oldId]=idle.shift();this.retireWarm(oldId,false);}
+ }
  launch(run,input){
   if(run.stopped||run.settled)return;
   const service=this.runtime.service(this.provider),model=this.runtime.models(this.provider).find(m=>m.id===run.args.model),effort=this.runtime.reasoning(run.args.model,this.profile,run.args.effort),env=this.runtime.env(this.provider),s=run.session;
   const prompt=this.inputText(input),args=[];
+  const sandboxMode=run.args.sandbox||s.sandbox||'';
+  let warmSignature='';
   if(this.provider==='claude'){
    args.push('-p','--output-format','stream-json','--verbose','--include-partial-messages','--model',model.id.slice('claude:'.length),'--effort',effort);
    if(s.nativeSession)args.push('--resume',s.nativeSession);else args.push('--session-id',s.id);
    if(s.mcpConfigPath)args.push('--mcp-config',s.mcpConfigPath);
    if(s.instructions)args.push('--append-system-prompt',s.instructions);
-   if((run.args.sandbox||s.sandbox)==='read-only')args.push('--permission-mode','plan');else if((run.args.sandbox||s.sandbox)==='danger-full-access')args.push('--dangerously-skip-permissions');else args.push('--permission-mode','acceptEdits');
+   if(sandboxMode==='read-only')args.push('--permission-mode','plan');else if(sandboxMode==='danger-full-access')args.push('--dangerously-skip-permissions');else args.push('--permission-mode','acceptEdits');
   }else{
    const variantSlug=model.variants[effort]||Object.values(model.variants||{})[0]||model.id.replace(/^gemini:/,'');
+   const instrHash=crypto.createHash('sha1').update(String(s.instructions||'')).digest('hex').slice(0,12);
+   warmSignature=`${variantSlug}|${effort}|${sandboxMode}|${s.cwd}|${s.mcpConfigPath||''}|${instrHash}`;
+   const existingWarm=this.warmProcs.get(run.threadId);
+   if(existingWarm&&!existingWarm.activeRun&&existingWarm.signature===warmSignature&&!existingWarm.child.killed&&existingWarm.child.exitCode==null&&existingWarm.child.stdin?.writable){
+    if(existingWarm.idleTimer){clearTimeout(existingWarm.idleTimer);existingWarm.idleTimer=null;}
+    existingWarm.activeRun=run;
+    existingWarm.lastUsedAt=Date.now();
+    run.warm=existingWarm;run.child=existingWarm.child;run.part++;run.itemId=`${run.id}-message-${run.part}`;run.text='';run.result=null;run.failed=false;run.failureMessage='';run.diagnostics='';
+    run.expectedResults=1;run.completedResults=0;run.stdinOpen=true;
+    if(run.part===1)this.notify(run,'turn/started',{turn:{id:run.id}});
+    existingWarm.child.stdin.write(JSON.stringify({event:'user',message:{content:prompt}})+'\n');
+    return;
+   }
+   if(existingWarm)this.retireWarm(run.threadId,false);
    args.push('--input-format','stream-json','--output-format','stream-json','--model',variantSlug,'--log-file','/dev/null');
    if(/-(?:low|medium|high|xhigh|max)$/.test(variantSlug))args.push('--effort',effort);
    if(s.nativeSession)args.push('--conversation',s.nativeSession);
-   if((run.args.sandbox||s.sandbox)==='read-only')args.push('--mode','plan');else if((run.args.sandbox||s.sandbox)==='danger-full-access')args.push('--dangerously-skip-permissions');else args.push('--mode','accept-edits','--sandbox');
+   if(sandboxMode==='read-only')args.push('--mode','plan');else if(sandboxMode==='danger-full-access')args.push('--dangerously-skip-permissions');else args.push('--mode','accept-edits','--sandbox');
   }
   const text=isAntigravityProvider(this.provider)&&!s.nativeSession&&s.instructions?s.instructions+'\n\n'+prompt:prompt;
   const child=this.runtime.spawn(service.bin,args,{cwd:s.cwd,env,detached:true,stdio:['pipe','pipe','pipe']});run.child=child;run.part++;run.itemId=`${run.id}-message-${run.part}`;run.text='';run.result=null;run.failed=false;run.failureMessage='';run.diagnostics='';
   if(run.part===1)this.notify(run,'turn/started',{turn:{id:run.id}});
   const lines=readline.createInterface({input:child.stdout,crlfDelay:Infinity});
-  lines.on('line',line=>{if(run.stopped||run.settled||line.length>4*1024*1024)return;try{this.event(run,JSON.parse(line));}catch{}});
-  child.stderr.on('data',chunk=>{if(run.settled)return;run.diagnostics=(run.diagnostics+chunk.toString()).slice(-8192);run.failureMessage=run.failureMessage||cliFailureMessage(run.diagnostics);});child.stdin.on('error',()=>{run.stdinOpen=false;});
-  child.on('error',()=>{run.stdinOpen=false;if(!run.stopped)this.finish(run,'failed','无法启动对应 CLI，请检查安装与登录状态');});
+  const proc=isAntigravityProvider(this.provider)?{child,lines,signature:warmSignature,activeRun:run,idleTimer:null,lastUsedAt:Date.now()}:null;
+  if(proc){run.warm=proc;this.warmProcs.set(run.threadId,proc);}
+  lines.on('line',line=>{
+   const cur=proc?proc.activeRun:run;
+   if(!cur||cur.stopped||cur.settled||line.length>4*1024*1024)return;
+   try{this.event(cur,JSON.parse(line));}catch{}
+  });
+  child.stderr.on('data',chunk=>{
+   const cur=proc?proc.activeRun:run;
+   if(!cur||cur.settled)return;
+   cur.diagnostics=(cur.diagnostics+chunk.toString()).slice(-8192);
+   cur.failureMessage=cur.failureMessage||cliFailureMessage(cur.diagnostics);
+  });
+  child.stdin.on('error',()=>{const cur=proc?proc.activeRun:run;if(cur)cur.stdinOpen=false;});
+  child.on('error',()=>{
+   const cur=proc?proc.activeRun:run;
+   if(proc&&this.warmProcs.get(run.threadId)===proc)this.warmProcs.delete(run.threadId);
+   if(!cur)return;
+   cur.stdinOpen=false;
+   if(!cur.stopped)this.finish(cur,'failed','无法启动对应 CLI，请检查安装与登录状态');
+  });
   child.on('close',code=>{
-   run.stdinOpen=false;
-   if(run.stopped||run.settled)return;
-   if(run.pending.length&&code===0&&!run.failed){const next=run.pending.splice(0).flat();setImmediate(()=>this.launch(run,next));return;}
-   const finalText=run.result||run.lastMessageText||run.text;
-   if(code===0&&!run.failed&&finalText)this.finish(run,'completed',finalText,run.lastMessageItemId||run.itemId);
-   else this.finish(run,'failed',run.failureMessage||'执行未完成，请检查该账号的登录状态、模型访问权限或额度');
+   const cur=proc?proc.activeRun:run;
+   if(proc){
+    if(proc.idleTimer){clearTimeout(proc.idleTimer);proc.idleTimer=null;}
+    if(this.warmProcs.get(run.threadId)===proc)this.warmProcs.delete(run.threadId);
+    proc.activeRun=null;
+   }
+   if(!cur)return;
+   cur.stdinOpen=false;
+   if(cur.stopped||cur.settled)return;
+   if(cur.pending.length&&code===0&&!cur.failed){const next=cur.pending.splice(0).flat();setImmediate(()=>this.launch(cur,next));return;}
+   if(cur.awaitingAskQuestion){
+    this.finish(cur,'failed',cur.failureMessage||'等待你的确认时会话已中断，请重试');
+    return;
+   }
+   const rawFinal=cur.result||cur.lastMessageText||cur.text;
+   const finalText=String(rawFinal||'').replace(/\[\[ask:[\s\S]*?(?:\]\]|$)/g,'').trim();
+   if(code===0&&!cur.failed&&finalText)this.finish(cur,'completed',finalText,cur.lastMessageItemId||cur.itemId);
+   else this.finish(cur,'failed',cur.failureMessage||'执行未完成，请检查该账号的登录状态、模型访问权限或额度');
   });
   if(isAntigravityProvider(this.provider)){
    run.expectedResults=1;run.completedResults=0;run.stdinOpen=true;
@@ -136,13 +209,13 @@ class CliAgentClient extends EventEmitter{
   let list=rawQuestions;
   if(typeof list==='string'){try{list=JSON.parse(list);}catch{list=[];}}
   if(!Array.isArray(list))return [];
-  return list.slice(0,3).map((q,idx)=>({
+  return list.slice(0,6).map((q,idx)=>({
    id:String(q?.id||`q-${idx+1}`),
    header:String(q?.header||'').trim(),
    question:String(q?.question||'请选择如何继续'),
    isOther:q?.isOther!==false&&q?.allowOther!==false,
    isMultiSelect:Boolean(q?.isMultiSelect||q?.is_multi_select),
-   options:(Array.isArray(q?.options)?q.options:[]).slice(0,6).map(opt=>typeof opt==='string'?{label:opt,description:''}:{label:String(opt?.label||''),description:String(opt?.description||'')}).filter(o=>o.label),
+   options:(Array.isArray(q?.options)?q.options:[]).slice(0,12).map(opt=>typeof opt==='string'?{label:opt,description:''}:{label:String(opt?.label||''),description:String(opt?.description||'')}).filter(o=>o.label),
   }));
  }
  extractAskDirective(text){
@@ -157,6 +230,10 @@ class CliAgentClient extends EventEmitter{
   const cleanText=source.replace(match[0],'').trim();
   return {questions,cleanText};
  }
+ extractImagePaths(text){
+  const matches=String(text||'').match(/\/[^\s"'<>()`]+\.(?:png|jpg|jpeg|webp|gif)/ig)||[];
+  return [...new Set(matches)];
+ }
  mapAntigravityTool(run,step){
   const done=step.state==='DONE';
   const method=done?'item/completed':'item/started';
@@ -164,80 +241,102 @@ class CliAgentClient extends EventEmitter{
   const info=step.tool_info||{};
   const name=String(step.tool_name||info.name||'工具执行');
   const params=info.parameters&&typeof info.parameters==='object'?info.parameters:{};
-  const output=typeof info.output==='string'?info.output:'';
+  const output=typeof info.output==='string'?info.output:(info.output!=null?JSON.stringify(info.output):'');
   const errText=info.error?(typeof info.error==='string'?info.error:String(info.error.message||info.error.type||'执行失败')):'';
   const durationMs=typeof step.duration_seconds==='number'&&Number.isFinite(step.duration_seconds)?Math.round(step.duration_seconds*1000):null;
 
   if(name==='ask_question'){
-   let rawQuestions=params.questions;
-   if(typeof rawQuestions==='string'){try{rawQuestions=JSON.parse(rawQuestions);}catch{rawQuestions=[];}}
-   if(!Array.isArray(rawQuestions))rawQuestions=[];
-   if(rawQuestions.length&&!run.askedSteps.has(step.step_index)){
+   const questions=this.normalizeAskQuestions(params.questions);
+   if(questions.length&&!run.askedSteps.has(step.step_index)&&!(done&&output.trim())){
     run.askedSteps.add(step.step_index);
     run.awaitingAskQuestion=true;
     const reqId=`agy-ask-${run.id}-${step.step_index}`;
-    const questions=rawQuestions.slice(0,3).map((q,idx)=>({
-     id:`q-${idx+1}`,
-     header:String(q?.header||'').trim(),
-     question:String(q?.question||'请选择如何继续'),
-     isOther:true,
-     isMultiSelect:Boolean(q?.is_multi_select||q?.isMultiSelect),
-     options:(Array.isArray(q?.options)?q.options:[]).slice(0,6).map(opt=>typeof opt==='string'?{label:opt,description:''}:{label:String(opt?.label||''),description:String(opt?.description||'')}).filter(o=>o.label),
-    }));
     this.pendingRequests.set(reqId,{run,questions});
     this.emit('request',{id:reqId,method:'item/tool/requestUserInput',params:{threadId:run.threadId,turnId:run.id,questions}});
    }
    return;
   }
   if(name==='update_steps'){
-   const rawSteps=Array.isArray(params.steps)?params.steps:[];
+   let rawSteps=params.steps;
+   if(typeof rawSteps==='string'){try{rawSteps=JSON.parse(rawSteps);}catch{rawSteps=[];}}
+   if(!Array.isArray(rawSteps))rawSteps=[];
    const statusMap={done:'completed',completed:'completed',in_progress:'in_progress',pending:'pending',failed:'failed',skipped:'completed'};
    const plan=rawSteps.map(s=>({step:String(s?.title||s?.step||''),status:statusMap[String(s?.status||'pending').toLowerCase()]||'pending'})).filter(s=>s.step);
-   this.notify(run,'turn/plan/updated',{plan,explanation:''});
+   this.notify(run,'turn/plan/updated',{plan,explanation:String(params.explanation||'')});
    return;
   }
-  if(name==='run_command'||name==='send_command_input'||name==='command_status'){
-   const cmd=String(params.CommandLine||params.command||params.Input||name);
+  if(name==='run_command'||name==='send_command_input'||name==='command_status'||name==='manage_task'){
+   const cmd=String(params.CommandLine||params.command||params.cmd||params.Input||(name==='manage_task'?`${params.Action||'status'} ${params.TaskId||''}`.trim():name));
    let exitCode=null;
    if(done){
     if(errText)exitCode=1;
-    else{const m=output.match(/Command exited with code (\d+)/);exitCode=m?Number(m[1]):0;}
+    else{
+     const m=output.match(/Command exited with code (\d+)/i)||output.match(/\bexit(?:ed with)? code[:\s]+(\d+)/i);
+     exitCode=m?Number(m[1]):0;
+    }
    }
    const aggregatedOutput=errText?(output?`${output}\n${errText}`:errText):output;
-   this.notify(run,method,{item:{id:itemId,type:'commandExecution',command:cmd,cwd:String(params.Cwd||run.session.cwd||''),aggregatedOutput,exitCode,durationMs}});
+   this.notify(run,method,{item:{id:itemId,type:'commandExecution',command:cmd,cwd:String(params.Cwd||params.cwd||params.workdir||run.session.cwd||''),aggregatedOutput,exitCode,durationMs}});
    return;
   }
-  if(['write_to_file','write_file','replace_file_content','multi_replace_file_content','edit_file','sed_file','notebook_edit'].includes(name)){
+  if(['write_to_file','write_file','replace_file_content','multi_replace_file_content','edit_file','sed_file','notebook_edit','delete_file'].includes(name)){
    const filePath=String(params.TargetFile||params.Path||params.FilePath||params.file_path||'');
-   const kindType=(name==='write_to_file'||name==='write_file')?'create':'update';
-   const diff=String(output||params.ReplacementContent||params.Replacement||'').slice(0,64*1024);
+   const kindType=name==='delete_file'?'delete':(name==='write_to_file'||name==='write_file')?'add':'update';
+   let diffText=output||params.ReplacementContent||params.Replacement||'';
+   if(!diffText&&Array.isArray(params.Edits)){
+    diffText=params.Edits.map((e,i)=>`# Edit ${i+1}\n${String(e?.Replacement||'')}`).join('\n\n');
+   }else if(!diffText&&Array.isArray(params.ReplacementChunks)){
+    diffText=params.ReplacementChunks.map((e,i)=>`# Chunk ${i+1}\n${String(e?.ReplacementContent||'')}`).join('\n\n');
+   }
+   const diff=String(diffText).slice(0,64*1024);
    const changes=filePath?[{path:filePath,kind:{type:kindType},diff}]:[];
    this.notify(run,method,{item:{id:itemId,type:'fileChange',changes}});
    return;
   }
-  if(name==='search_web'||name==='read_url_content'){
+  if(name==='search_web'||name==='read_url_content'||name==='fetch_url'){
    const query=String(params.query||params.Query||params.Url||params.url||name).slice(0,200);
    this.notify(run,method,{item:{id:itemId,type:'webSearch',query}});
    return;
   }
-  if(['invoke_subagent','manage_subagents','run_workflow','browser_subagent','swarm'].includes(name)){
-   const tool=name==='invoke_subagent'||name==='browser_subagent'?'spawn_agent':name;
-   this.notify(run,method,{item:{id:itemId,type:'collabToolCall',tool,agentStatus:done?'completed':'running'}});
-   return;
-  }
-  if(name==='generate_image'&&done){
-   const match=output.match(/(\/[^\s"'<>]+\.(?:png|jpg|jpeg|webp|gif))/i);
-   if(match){
-    this.notify(run,'item/completed',{item:{id:itemId,type:'imageGeneration',savedPath:match[1]}});
+  if(name==='generate_image'||(name==='invoke_subagent'&&String(params.TypeName||'').toLowerCase()==='image-generator')){
+   if(!done){
+    this.notify(run,'item/started',{item:{id:itemId,type:'imageGeneration',status:'in_progress'}});
+    return;
+   }
+   const paths=this.extractImagePaths(output);
+   if(paths.length){
+    paths.forEach((imgPath,idx)=>{
+     this.notify(run,'item/completed',{item:{id:idx===0?itemId:`${itemId}-${idx}`,type:'imageGeneration',savedPath:imgPath}});
+    });
+    return;
+   }
+   if(errText){
+    this.notify(run,'item/completed',{item:{id:itemId,type:'imageGeneration',failure:{message:errText}}});
     return;
    }
   }
+  if(['invoke_subagent','define_subagent','manage_subagents','run_workflow','browser_subagent','swarm','send_message'].includes(name)){
+   const toolMap={invoke_subagent:'spawnAgent',browser_subagent:'spawnAgent',send_message:'sendMessage',manage_subagents:'listAgents'};
+   const tool=toolMap[name]||name;
+   const promptText=String(params.Prompt||params.Description||params.Message||params.brief||'').slice(0,2000);
+   this.notify(run,method,{item:{id:itemId,type:'collabAgentToolCall',tool,status:done?(errText?'failed':'completed'):'inProgress',prompt:promptText||null,agentStatus:done?(errText?'failed':'completed'):'running',role:String(params.Role||params.TypeName||params.name||''),output:output.slice(0,8192),error:errText||null,durationMs}});
+   return;
+  }
+  if(name.startsWith('mcp_')||info.server){
+   const server=String(info.server||name.split('_')[1]||'mcp');
+   const toolName=info.server?name:name.replace(/^mcp_[^_]+_/,'');
+   this.notify(run,method,{item:{id:itemId,type:'mcpToolCall',server,tool:toolName,arguments:params,status:done?(errText?'failed':'completed'):'inProgress',result:done&&output?{content:[{type:'text',text:output.slice(0,16384)}]}:null,error:errText?{message:errText}:null,durationMs}});
+   return;
+  }
   let label=name;
   if(name==='read_file'||name==='view_file'){const p=String(params.Path||params.AbsolutePath||params.file_path||'');label=p?`读取 ${path.basename(p)}`:'读取文件';}
+  else if(name==='view_file_outline'||name==='view_code_item'){const p=String(params.AbsolutePath||params.File||'');label=p?`查看代码结构 ${path.basename(p)}`:'查看代码结构';}
   else if(name==='grep_search'){const q=String(params.Query||params.query||'').slice(0,40);label=q?`搜索 ${q}`:'代码搜索';}
   else if(name==='find_by_name'){const p=String(params.Pattern||params.pattern||'').slice(0,40);label=p?`查找 ${p}`:'查找文件';}
   else if(name==='list_dir'){const d=String(params.DirectoryPath||'');label=d?`查看目录 ${path.basename(d)||d}`:'查看目录';}
-  this.notify(run,method,{item:{id:itemId,type:'dynamicToolCall',tool:label}});
+  else if(name==='schedule'){label='设置定时任务';}
+  const contentItems=done&&output?[{type:'inputText',text:output.slice(0,16384)}]:null;
+  this.notify(run,method,{item:{id:itemId,type:'dynamicToolCall',tool:label,arguments:params,contentItems,success:done?!errText:null,error:errText||null,durationMs}});
  }
  event(run,event){
   const s=run.session;
@@ -253,9 +352,35 @@ class CliAgentClient extends EventEmitter{
    if(event.type==='user')for(const block of event.message?.content||[])if(block.type==='tool_result')this.tool(run,block.tool_use_id,'工具执行',true);
    if(event.type==='result'){run.failed=Boolean(event.is_error);run.result=typeof event.result==='string'?event.result:run.text;}
   }else{
+   if(event.event==='error'){
+    const rawErr=typeof event.error==='string'?event.error:(event.error?.message||event.message||'');
+    const mapped=cliFailureMessage(rawErr)||(rawErr?String(rawErr).slice(0,300):'');
+    if(mapped)run.failureMessage=mapped;
+    if(event.fatal){
+     run.failed=true;run.stdinOpen=false;this.retireWarm(run.threadId,true);
+     this.finish(run,'failed',run.failureMessage||'Antigravity 执行出错');
+    }
+    return;
+   }
    if(event.event==='step_update'){
     const step=event.step_update||{};
     if(step.usage)this.emitUsage(run,step.usage);
+    const isThought=['thought','thinking','reasoning'].includes(String(step.step_type||'').toLowerCase())||Boolean(step.thought_delta||step.thinking_delta);
+    if(isThought){
+     const rItemId=`${run.id}-reasoning-${step.step_index??run.part}`;
+     const rDelta=String(step.thought_delta||step.thinking_delta||step.text_delta||'');
+     if(rDelta){
+      const nextR=(run.reasoningTexts.get(rItemId)||'')+rDelta;
+      run.reasoningTexts.set(rItemId,nextR);
+      this.notify(run,'item/reasoning/summaryTextDelta',{itemId:rItemId,delta:rDelta,summaryIndex:0});
+     }
+     if(step.state==='DONE'){
+      const finalR=run.reasoningTexts.get(rItemId)||String(step.thought||step.thinking||step.text||'');
+      if(finalR.trim()){
+       this.notify(run,'item/completed',{item:{id:rItemId,type:'reasoning',summary:[finalR.trim()],content:[]}});
+      }
+     }
+    }
     if(step.step_type==='agent_response'&&!run.awaitingAskQuestion){
      const itemId=`${run.id}-step-${step.step_index??run.part}`;
      if(step.text_delta){
@@ -265,8 +390,12 @@ class CliAgentClient extends EventEmitter{
       this.notify(run,'item/agentMessage/delta',{itemId,delta:String(step.text_delta)});
      }
      if(step.state==='DONE'){
-      const stepText=run.stepTexts.get(itemId)||'';
-      const cleanedStep=stepText.replace(/\[\[ask:[\s\S]*?\]\]/g,'').trim();
+      let stepText=run.stepTexts.get(itemId)||'';
+      if(!stepText){
+       const fallback=String(step.text||step.content||step.response||'');
+       if(fallback){stepText=fallback;run.stepTexts.set(itemId,stepText);run.text=stepText;}
+      }
+      const cleanedStep=stepText.replace(/\[\[ask:[\s\S]*?(?:\]\]|$)/g,'').trim();
       if(stepText.trim()){
        run.lastMessageItemId=itemId;run.lastMessageText=stepText;
        if(cleanedStep){
@@ -283,14 +412,15 @@ class CliAgentClient extends EventEmitter{
     run.completedResults+=1;
     const status=String(res.status||'').toUpperCase();
     if(status==='INTERRUPTED'||status==='CANCELED'){
-     run.stdinOpen=false;try{run.child?.stdin?.end();}catch{}
+     run.stdinOpen=false;this.retireWarm(run.threadId,false);try{run.child?.stdin?.end();}catch{}
      this.finish(run,'interrupted','');
      return;
     }
     if(status!=='SUCCESS'){
      run.failed=true;
-     run.failureMessage=cliFailureMessage(res.error)||(res.error?String(res.error).slice(0,300):'')||run.failureMessage;
-     run.stdinOpen=false;try{run.child?.stdin?.end();}catch{}
+     run.failureMessage=cliFailureMessage(res.error)||(res.error?String(res.error).slice(0,300):'')||run.failureMessage||'Antigravity 执行失败，请重试';
+     run.stdinOpen=false;this.retireWarm(run.threadId,true);
+     this.finish(run,'failed',run.failureMessage);
      return;
     }
     const finalText=typeof res.response==='string'&&res.response.trim()?res.response:(run.lastMessageText||run.text);
@@ -307,8 +437,10 @@ class CliAgentClient extends EventEmitter{
      return;
     }
     if(run.completedResults>=run.expectedResults){
-     run.stdinOpen=false;try{run.child?.stdin?.end();}catch{}
-     this.finish(run,'completed',finalText,run.lastMessageItemId||`${run.id}-final`);
+     run.stdinOpen=false;
+     this.parkWarm(run);
+     const cleanFinal=String(finalText||'').replace(/\[\[ask:[\s\S]*?(?:\]\]|$)/g,'').trim();
+     this.finish(run,'completed',cleanFinal,run.lastMessageItemId||`${run.id}-final`);
     }
    }
   }
@@ -320,7 +452,7 @@ class CliAgentClient extends EventEmitter{
   this.notify(run,'turn/completed',{turn:{id:run.id,status,error:status==='failed'?{message:text}:undefined}});
  }
  kill(run){if(!run.child)return;try{process.kill(-run.child.pid,'SIGTERM');}catch{run.child.kill();}const timer=setTimeout(()=>{try{process.kill(-run.child.pid,'SIGKILL');}catch{}},1500);timer.unref?.();}
- close(){for(const run of this.runs.values()){run.stopped=true;run.stdinOpen=false;this.kill(run);}this.runs.clear();this.closed=true;}
+ close(){this.closed=true;for(const id of [...this.warmProcs.keys()])this.retireWarm(id,true);for(const run of this.runs.values()){run.stopped=true;run.stdinOpen=false;this.kill(run);}this.runs.clear();}
  respond(id,result){
   const pending=this.pendingRequests.get(id);
   if(!pending)return;

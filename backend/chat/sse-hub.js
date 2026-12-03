@@ -5,18 +5,28 @@ class ConversationSseHub {
     this.service = service;
     this.subscribers = new Map();
     this.broadcasts = new Map();
+    this.lastSentAt = new Map();
   }
 
   scheduleConversationEvent(conversationId) {
     if (!this.subscribers.get(conversationId)?.size ||
         this.broadcasts.has(conversationId)) return;
-    const timer = setTimeout(() => {
+    const now = Date.now();
+    const last = this.lastSentAt.get(conversationId) || 0;
+    const delay = now - last >= 45 ? 0 : Math.max(10, 45 - (now - last));
+    const flush = () => {
       this.broadcasts.delete(conversationId);
       const conversation = this.service.readConversation(conversationId);
       if (!conversation || conversation.archived) return;
+      this.lastSentAt.set(conversationId, Date.now());
       this.broadcastConversationEvent(
         conversationId, "delta", this.service.publicConversationDelta(conversation));
-    }, 180);
+    };
+    if (delay === 0) {
+      flush();
+      return;
+    }
+    const timer = setTimeout(flush, delay);
     timer.unref();
     this.broadcasts.set(conversationId, timer);
   }
@@ -80,7 +90,7 @@ class ConversationSseHub {
     subscriber.heartbeat = setInterval(() => {
       if (res.destroyed || res.writableEnded) subscriber.close();
       else res.write(": keep-alive\n\n");
-    }, 25_000);
+    }, 15_000);
     subscriber.heartbeat.unref();
     subscribers.add(subscriber);
     req.on("aborted", subscriber.close);

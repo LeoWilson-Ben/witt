@@ -14,6 +14,7 @@ const {
   MediaArtifacts,
   servePublicArtifactPreview,
   servePublicArtifactSource,
+  servePublicArtifactDownload,
 } = require("./chat/media-artifacts");
 const { UsageService } = require("./chat/usage-service");
 const {
@@ -57,6 +58,7 @@ class ChatService {
       : DEFAULT_TURN_IDLE_TIMEOUT_MS;
     this.providerRuntime = options.providerRuntime || null;
     this.remoteWorkspaceService = options.remoteWorkspaceService || null;
+    this.downloadOrigin = String(options.downloadOrigin || "").trim().replace(/\/+$/, "");
     this.codexProfiles = options.codexProfiles || {
       default: {
         id: "default",
@@ -75,17 +77,12 @@ class ChatService {
     this.clientScope = options.clientScope || crypto.randomUUID();
     this.imageDir = options.imageDir || path.join(path.dirname(this.chatDir), "chat-images");
     this.previewDir = path.join(this.dataDir, ".witt-previews");
-    this.deliveryRoots = (options.deliveryRoots || [
-      this.dataDir,
-      this.projectsDir,
-      this.userWorkspaceDir,
-      this.codexWorkDir,
-      "/var/lib/witt/Documents",
-      "/data/builds",
-      "/data/xuanyu-build-console",
-    ]).flatMap((root) => {
-      try { return [fs.realpathSync(root)]; } catch { return []; }
-    });
+    this.explicitDeliveryRoots = Array.isArray(options.deliveryRoots)
+      ? options.deliveryRoots.flatMap((root) => {
+          try { return [fs.realpathSync(root)]; } catch { return []; }
+        })
+      : null;
+    this.deliveryRoots = this.deliveryRootsFor();
     this.activeTurns = new Map();
     const concurrency = Number(options.maxConcurrentTurns ?? process.env.WITT_MAX_CONCURRENT_TURNS ?? 3);
     this.maxConcurrentTurns = Number.isFinite(concurrency) ? Math.max(1, Math.min(8, Math.floor(concurrency))) : 3;
@@ -280,8 +277,42 @@ class ChatService {
     return this._media().parsePreviewMarkers(value);
   }
 
-  publishPreviewSnapshot(assistant, requestedPath) {
-    return this._media().publishPreviewSnapshot(assistant, requestedPath);
+  deliveryRootsFor(conversation = null) {
+    if (this.explicitDeliveryRoots) return this.explicitDeliveryRoots;
+    const candidates = [
+      this.dataDir,
+      this.projectsDir,
+      this.userWorkspaceDir,
+    ];
+    if (this.serverAdministrator) {
+      candidates.push(
+        this.codexWorkDir,
+        conversation ? this.effectiveWorkDir(conversation) : null,
+        "/var/lib/witt",
+        "/srv",
+        "/data",
+        "/tmp",
+        "/var/www",
+        "/home/ubuntu",
+      );
+    }
+    const seen = new Set();
+    const roots = [];
+    for (const root of candidates) {
+      if (!root) continue;
+      try {
+        const resolved = fs.realpathSync(root);
+        if (!seen.has(resolved)) {
+          seen.add(resolved);
+          roots.push(resolved);
+        }
+      } catch {}
+    }
+    return roots;
+  }
+
+  publishPreviewSnapshot(assistant, requestedPath, conversation = null) {
+    return this._media().publishPreviewSnapshot(assistant, requestedPath, conversation);
   }
 
   publicConversation(conversation, includeMessages = true) {
@@ -584,7 +615,7 @@ class ChatService {
             searchSnippet: conversation.snippet } : {}) }))
         .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt));
       const activeConversationIds = [...this.activeTurns.values()]
-        .filter((turn) => turn.ownerDeviceId === deviceId && !turn.finished).map((turn) => turn.conversationId);
+        .filter((turn) => !turn.finished).map((turn) => turn.conversationId);
       this.sendJson(res, 200, { activeConversationId: activeConversationIds[0] || null,
         activeConversationIds, maxConcurrentTasks: this.maxConcurrentTurns, conversations,
         currentDeviceLabel: this.deviceLabel(deviceId) });
@@ -592,7 +623,8 @@ class ChatService {
     }
 
     if (req.method === "GET" && url.pathname === "/chat/workspace-overview") {
-      Promise.resolve().then(() => workspaceOverview({ workDir: this.codexWorkDir, dataDir: this.dataDir, includeAllServices: Boolean(principal.admin || principal.fullServerAccess) }))
+      const clusterOnly = url.searchParams.get("scope") === "cluster";
+      Promise.resolve().then(() => workspaceOverview({ workDir: this.codexWorkDir, dataDir: this.dataDir, includeAllServices: Boolean(principal.admin || principal.fullServerAccess), clusterOnly }))
         .then((payload) => this.sendJson(res, 200, payload))
         .catch(() => this.sendJson(res, 503, { error: "暂时无法读取项目与服务状态" }));
       return true;
@@ -687,13 +719,38 @@ class ChatService {
       return true;
     }
 
+    const artifactTicketMatch = url.pathname.match(
+      /^\/chat\/conversations\/([a-f0-9-]{36})\/messages\/([a-f0-9-]{36})\/artifacts\/([a-f0-9-]{36})\/download-ticket$/);
+    if (req.method === "POST" && artifactTicketMatch) {
+      const issued = this.issueArtifactDownloadToken(
+        artifactTicketMatch[1], artifactTicketMatch[2], artifactTicketMatch[3]);
+      if (issued.errorStatus) {
+        this.sendJson(res, issued.errorStatus, { error: issued.error });
+        return true;
+      }
+      const relativeUrl = `/vault-api/chat/artifact-downloads/${issued.token}`;
+      this.sendJson(res, 200, {
+        url: this.downloadOrigin ? `${this.downloadOrigin}${relativeUrl}` : relativeUrl,
+        token: issued.token,
+        name: issued.name,
+        size: issued.size,
+        mimeType: issued.mimeType,
+        expiresAt: issued.expiresAt,
+      });
+      return true;
+    }
+
     const artifactMatch = url.pathname.match(
       /^\/chat\/conversations\/([a-f0-9-]{36})\/messages\/([a-f0-9-]{36})\/artifacts\/([a-f0-9-]{36})(\/preview)?$/);
-    if (req.method === "GET" && artifactMatch) {
+    if ((req.method === "GET" || req.method === "HEAD") && artifactMatch) {
       if (artifactMatch[4]) {
+        if (req.method !== "GET") {
+          this.sendJson(res, 405, { error: "不支持此请求方法" });
+          return true;
+        }
         this.previewArtifact(res, artifactMatch[1], artifactMatch[2], artifactMatch[3]);
       } else {
-        this.downloadArtifact(res, artifactMatch[1], artifactMatch[2], artifactMatch[3]);
+        this.downloadArtifact(req, res, artifactMatch[1], artifactMatch[2], artifactMatch[3]);
       }
       return true;
     }
@@ -1074,12 +1131,14 @@ class ChatService {
           this.sendJson(res, 403, { error: "该用户不能使用这个 Codex 账号" });
           return;
         }
-        if (conversation.codexThreadId &&
-            requestedProfile.id !== this.profileFor(conversation).id) {
-          this.sendJson(res, 409, { error: "已有上下文的对话不能切换 Codex 账号" });
-          return;
+        const profileChanged = requestedProfile.id !== this.profileFor(conversation).id;
+        if (profileChanged && conversation.codexThreadId) {
+          conversation.codexThreadId = null;
+          conversation.replayHistoryOnNextTurn = true;
+        } else if (profileChanged && Array.isArray(conversation.messages) && conversation.messages.length > 0) {
+          conversation.replayHistoryOnNextTurn = true;
         }
-        if (!conversation.codexThreadId && !Object.hasOwn(body || {}, "workDir")) {
+        if (!conversation.codexThreadId && !(Array.isArray(conversation.messages) && conversation.messages.length > 0) && !Object.hasOwn(body || {}, "workDir")) {
           requestedWorkDir = requestedProfile.id === "default" ? "" : requestedProfile.workDir;
         }
       }
@@ -1243,10 +1302,6 @@ class ChatService {
     const current = this.activeFor(conversationId);
     if (!current || current.conversationId !== conversationId || current.finished) {
       this.sendJson(res, 409, { error: "当前对话没有正在执行的任务" });
-      return;
-    }
-    if (current.ownerDeviceId && current.ownerDeviceId !== deviceId) {
-      this.sendJson(res, 409, { error: "这一轮由另一台设备发起，不能从当前设备暂停" });
       return;
     }
     current.interruptRequested = true;
@@ -1510,8 +1565,17 @@ class ChatService {
       ];
     }
 
-    const hasAvailableDecisions = method === "item/commandExecution/requestApproval" &&
+    const hasAvailableDecisions = (method === "item/commandExecution/requestApproval" ||
+      method === "item/fileChange/requestApproval") &&
       Array.isArray(params.availableDecisions) && params.availableDecisions.length > 0;
+    if (method === "execCommandApproval" || method === "applyPatchApproval") {
+      return [
+        makeChoice("legacy-approved", "允许一次", "仅批准当前这项操作", { decision: "approved" }),
+        makeChoice("legacy-session", "在本会话中允许", "相同操作在本次会话中不再询问", { decision: "approved_for_session" }),
+        makeChoice("legacy-denied", "拒绝并继续", "不执行这项操作，让助手尝试其他做法", { decision: "denied" }, "declined"),
+        makeChoice("legacy-abort", "拒绝并停止本轮", "不执行操作，并立即停止当前任务", { decision: "abort" }, "declined"),
+      ];
+    }
     let decisions = hasAvailableDecisions
       ? params.availableDecisions
       : ["accept", "acceptForSession"];
@@ -1531,7 +1595,7 @@ class ChatService {
         });
       }
       decisions.push("decline", "cancel");
-    } else if (method === "item/fileChange/requestApproval") {
+    } else if (method === "item/fileChange/requestApproval" && !hasAvailableDecisions) {
       decisions = ["accept", "acceptForSession", "decline", "cancel"];
     }
 
@@ -1597,11 +1661,11 @@ class ChatService {
     ].filter(Boolean);
     if (method === "item/tool/requestUserInput") {
       const questions = (Array.isArray(params.questions) ? params.questions : [])
-        .slice(0, 3).map((question, index) => ({
+        .slice(0, 6).map((question, index) => ({
           id: String(question?.id || `question-${index + 1}`).slice(0, 120),
           header: compact(question?.header || "", 120),
           question: compact(question?.question || "请选择如何继续", 500),
-          allowOther: Array.isArray(question?.options) && question.options.length > 0,
+          allowOther: Array.isArray(question?.options) && question.options.length > 0 && question?.isOther !== false,
           isSecret: Boolean(question?.isSecret),
           isMultiSelect: Boolean(question?.isMultiSelect || question?.is_multi_select),
           options: Array.isArray(question?.options)
@@ -1629,20 +1693,21 @@ class ChatService {
         approvalMode: compact(params.mode, 30),
       };
     }
-    if (method === "item/commandExecution/requestApproval") {
+    if (method === "item/commandExecution/requestApproval" || method === "execCommandApproval") {
       const isNetwork = Boolean(network.host);
+      const commandText = Array.isArray(params.command) ? params.command.join(" ") : params.command;
       return {
         approvalType: isNetwork ? "network" : "command",
         title: isNetwork ? "允许访问网络？" : "允许执行这条命令？",
         reason: compact(params.reason, 500),
-        command: compact(params.command, 4000),
+        command: compact(commandText, 4000),
         cwd: compact(params.cwd, 800),
         host: compact(network.host, 300),
         protocol: compact(network.protocol, 30),
         permissionSummary: compact(permissionParts.join("\n"), 1800),
       };
     }
-    if (method === "item/fileChange/requestApproval") {
+    if (method === "item/fileChange/requestApproval" || method === "applyPatchApproval") {
       return {
         approvalType: "file",
         title: "允许修改这些文件？",
@@ -1669,6 +1734,8 @@ class ChatService {
       "item/permissions/requestApproval",
       "item/tool/requestUserInput",
       "mcpServer/elicitation/request",
+      "execCommandApproval",
+      "applyPatchApproval",
     ]);
     if (!supported.has(request.method)) {
       try { current.client.respond(request.id, { decision: "decline" }); } catch {}
@@ -1676,9 +1743,12 @@ class ChatService {
     }
     if (!this.serverAdministrator && [
       "item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval",
+      "execCommandApproval", "applyPatchApproval",
     ].includes(request.method)) {
       try { current.client.respond(request.id, request.method === "item/permissions/requestApproval"
-        ? { permissions: {}, scope: "turn" } : { decision: "decline" }); } catch {}
+        ? { permissions: {}, scope: "turn" }
+        : ["execCommandApproval", "applyPatchApproval"].includes(request.method)
+          ? { decision: "denied" } : { decision: "decline" }); } catch {}
       return;
     }
     const conversation = this.readConversation(conversationId);
@@ -1729,11 +1799,6 @@ class ChatService {
         return;
       }
       const current = this.activeFor(conversationId);
-      if (current?.conversationId === conversationId && current.ownerDeviceId &&
-          current.ownerDeviceId !== deviceId) {
-        this.sendJson(res, 409, { error: "这一轮由另一台设备发起，请在原设备上确认" });
-        return;
-      }
       const pending = current?.conversationId === conversationId
         ? current.pendingApprovals?.get(approvalId) : null;
       if (!pending) {
@@ -2025,13 +2090,33 @@ class ChatService {
         developerInstructions: this.buildDeveloperInstructions(conversation),
         mcpConfigPath: remote?.runtime?.mcpConfigPath || null,
       };
-      const threadResult = conversation.codexThreadId
-        ? await client.request("thread/resume", {
-            ...threadOptions, threadId: conversation.codexThreadId, excludeTurns: true,
-          })
-        : await client.request("thread/start", {
-            ...threadOptions,
-          });
+      if (!client._loadedThreads) {
+        client._loadedThreads = new Map();
+        client.once?.("close", () => client._loadedThreads?.clear());
+      }
+      const threadSig = JSON.stringify([
+        threadOptions.cwd, threadOptions.model, threadOptions.sandbox,
+        threadOptions.approvalPolicy, threadOptions.mcpConfigPath,
+        crypto.createHash("sha1").update(String(threadOptions.developerInstructions || "")).digest("hex"),
+      ]);
+      const canSkipResume = Boolean(
+        !profile.provider &&
+        conversation.codexThreadId &&
+        !client.closed &&
+        client._loadedThreads.get(conversation.codexThreadId) === threadSig
+      );
+      const threadResult = canSkipResume
+        ? { thread: { id: conversation.codexThreadId } }
+        : conversation.codexThreadId
+          ? await client.request("thread/resume", {
+              ...threadOptions, threadId: conversation.codexThreadId, excludeTurns: true,
+            })
+          : await client.request("thread/start", {
+              ...threadOptions,
+            });
+      if (!profile.provider && threadResult?.thread?.id) {
+        client._loadedThreads.set(threadResult.thread.id, threadSig);
+      }
       if (this.activeFor(conversation.id) !== active || active.finished) return;
       const latestConversation = this.readConversation(conversation.id) || conversation;
       latestConversation.codexThreadId = threadResult.thread.id;
@@ -2039,7 +2124,7 @@ class ChatService {
       active.generatedImageFiles = profile.provider ? new Set() :
         this.generatedImageFiles(threadResult.thread.id, profile.codexHome);
       this.writeConversation(latestConversation);
-      const turnResult = await client.request("turn/start", {
+      const startTurnReq = () => client.request("turn/start", {
         threadId: threadResult.thread.id,
         input: this.buildInputs(latestConversation, user, attachments, false),
         model,
@@ -2047,6 +2132,18 @@ class ChatService {
         cwd: workDir,
         approvalPolicy: policy.approvalPolicy,
       });
+      let turnResult;
+      try {
+        turnResult = await startTurnReq();
+      } catch (startError) {
+        if (!canSkipResume) throw startError;
+        client._loadedThreads.delete(threadResult.thread.id);
+        await client.request("thread/resume", {
+          ...threadOptions, threadId: threadResult.thread.id, excludeTurns: true,
+        });
+        client._loadedThreads.set(threadResult.thread.id, threadSig);
+        turnResult = await startTurnReq();
+      }
       if (this.activeFor(conversation.id) !== active || active.finished) return;
       if (latestConversation.replayHistoryOnNextTurn || latestConversation.projectSwitchNotice) {
         delete latestConversation.replayHistoryOnNextTurn;
@@ -2120,6 +2217,104 @@ class ChatService {
     } else if (method === "model/safetyBuffering/updated") {
       this.addActivity(assistant, "safety", params.showBufferingUi
         ? "正在完成安全校验" : "安全校验完成", params.showBufferingUi ? "running" : "completed");
+    } else if (method === "error") {
+      const errMsg = String(params.error?.message || "遇到临时错误").trim().slice(0, 200);
+      if (params.willRetry) {
+        this.addActivity(assistant, "thinking", `遇到临时错误，正在重试：${errMsg}`, "running");
+      } else {
+        this.addActivity(assistant, "error", errMsg, "failed");
+      }
+    } else if (method === "warning" || method === "guardianWarning") {
+      const warnMsg = String(params.message || params.warning || "").trim().slice(0, 200);
+      if (warnMsg) this.addActivity(assistant, "safety", warnMsg, "completed");
+    } else if (method === "thread/compacted") {
+      conversation.contextCompaction = { status: "completed", updatedAt: new Date().toISOString() };
+      this.addActivity(assistant, "compact", "上下文压缩完成", "completed");
+    } else if (method === "serverRequest/resolved") {
+      const resolvedRpcId = String(params.requestId ?? "");
+      for (const [approvalId, pending] of [...(active.pendingApprovals?.entries() || [])]) {
+        if (String(pending.rpcId) !== resolvedRpcId) continue;
+        active.pendingApprovals.delete(approvalId);
+        const entry = (assistant.stream || []).find(
+          (candidate) => candidate.kind === "approval" && candidate.approvalId === approvalId);
+        if (entry && entry.status === "pending") {
+          entry.status = "expired";
+          entry.resolutionLabel = "已自动处理";
+          entry.resolvedAt = new Date().toISOString();
+        }
+      }
+    } else if (method === "item/autoApprovalReview/started" || method === "item/autoApprovalReview/completed") {
+      const done = method === "item/autoApprovalReview/completed";
+      this.addActivity(assistant, "safety", done ? "自动安全审查完成" : "正在进行自动安全审查", done ? "completed" : "running");
+    } else if (method === "hook/started" || method === "hook/completed") {
+      const done = method === "hook/completed";
+      const hookName = String(params.run?.eventName || params.run?.name || "").trim();
+      this.addActivity(assistant, "tool", done ? `钩子执行完成${hookName ? `：${hookName}` : ""}` : `正在执行钩子${hookName ? `：${hookName}` : ""}`, done ? "completed" : "running");
+    } else if (method === "item/commandExecution/outputDelta") {
+      const entry = (assistant.stream || []).find((candidate) => candidate.id === params.itemId && candidate.kind === "command");
+      if (entry) {
+        entry.details = entry.details || { command: entry.label || "", cwd: "", exitCode: null, durationMs: null, output: "" };
+        entry.details.output = `${entry.details.output || ""}${String(params.delta || "")}`.slice(-64 * 1024);
+      }
+    } else if (method === "item/fileChange/patchUpdated") {
+      const changes = Array.isArray(params.changes) ? params.changes : [];
+      const count = changes.length;
+      const entry = this.upsertStream(assistant, params.itemId, {
+        kind: "file",
+        label: count ? `正在修改 ${count} 个文件` : "正在修改项目文件",
+        status: "running",
+        count,
+        details: {
+          changes: changes.slice(0, 100).map((change) => ({
+            path: String(change.path || ""),
+            kind: String(change.kind?.type || "update"),
+            movePath: change.kind?.move_path ? String(change.kind.move_path) : null,
+            diff: String(change.diff || "").slice(0, 64 * 1024),
+          })),
+        },
+      });
+      if (entry && active.previewSourcePath) {
+        this.publishPreviewSnapshot(assistant, active.previewSourcePath);
+      }
+    } else if (method === "item/mcpToolCall/progress") {
+      const progressText = String(params.message || "").trim().slice(0, 160);
+      if (progressText) {
+        this.addActivity(assistant, "tool", progressText, "running");
+        const entry = (assistant.stream || []).find((candidate) => candidate.id === params.itemId && candidate.kind === "tool");
+        if (entry) {
+          entry.details = entry.details || {};
+          entry.details.progress = progressText;
+        }
+      }
+    } else if (method === "item/reasoning/summaryTextDelta" || method === "item/reasoning/textDelta" || method === "item/reasoning/summaryPartAdded") {
+      const entry = this.upsertStream(assistant, params.itemId, {
+        kind: "reasoning",
+        label: "思考过程",
+        status: "running",
+      });
+      entry.details = entry.details || { summary: [], content: [] };
+      if (method === "item/reasoning/summaryPartAdded") {
+        const idx = Math.max(0, Number(params.summaryIndex || 0));
+        if (!entry.details.summary[idx]) entry.details.summary[idx] = "";
+      } else if (method === "item/reasoning/summaryTextDelta") {
+        const idx = Math.max(0, Number(params.summaryIndex || 0));
+        entry.details.summary[idx] = `${entry.details.summary[idx] || ""}${String(params.delta || "")}`.slice(-32 * 1024);
+      } else {
+        const idx = Math.max(0, Number(params.contentIndex || 0));
+        entry.details.content[idx] = `${entry.details.content[idx] || ""}${String(params.delta || "")}`.slice(-32 * 1024);
+      }
+      const firstLine = (entry.details.summary.find(Boolean) || entry.details.content.find(Boolean) || "")
+        .split("\n").map((l) => l.replace(/^[#*\s]+/, "").trim()).find(Boolean) || "";
+      if (firstLine) entry.label = `思考：${firstLine.slice(0, 60)}`;
+    } else if (method === "item/plan/delta") {
+      const entry = this.upsertStream(assistant, params.itemId, {
+        kind: "plan",
+        label: "正在制定执行计划",
+        status: "running",
+      });
+      entry.details = entry.details || { text: "" };
+      entry.details.text = `${entry.details.text || ""}${String(params.delta || "")}`.slice(-64 * 1024);
+      entry.explanation = entry.details.text.slice(0, 500);
     } else if (method === "item/agentMessage/delta") {
       const entry = this.upsertStream(assistant, params.itemId, {
         kind: "message",
@@ -2171,10 +2366,24 @@ class ChatService {
           this.publishPreviewSnapshot(assistant, active.previewSourcePath);
         }
       } else if (item.type === "mcpToolCall") {
-        const label = item.tool ? `调用工具：${item.tool}` : "正在调用已连接的工具";
-        this.addActivity(assistant, "tool", label, status);
+        const label = item.tool ? `调用工具：${item.server ? `${item.server} / ` : ""}${item.tool}` : "正在调用已连接的工具";
+        const toolFailed = status === "completed" && Boolean(item.error);
+        const itemStatus = toolFailed ? "failed" : status;
+        const resultText = Array.isArray(item.result?.content)
+          ? item.result.content.filter((c) => c?.type === "text" && c.text).map((c) => c.text).join("\n").slice(0, 16384)
+          : "";
+        const errMsg = item.error ? String(item.error.message || item.error) : "";
+        this.addActivity(assistant, "tool", label, itemStatus);
         this.upsertStream(assistant, item.id, {
-          kind: "tool", label, status,
+          kind: "tool", label, status: itemStatus,
+          details: {
+            server: String(item.server || ""),
+            tool: String(item.tool || ""),
+            arguments: item.arguments ?? null,
+            output: resultText,
+            error: errMsg,
+            durationMs: Number.isInteger(item.durationMs) ? item.durationMs : null,
+          },
         });
         if (method === "item/completed") {
           this.captureToolImages(assistant, item).forEach((image, index) => {
@@ -2188,10 +2397,25 @@ class ChatService {
           });
         }
       } else if (item.type === "dynamicToolCall") {
-        const label = item.tool ? `调用工具：${item.tool}` : "正在调用工具";
-        this.addActivity(assistant, "tool", label, status);
+        const label = item.tool ? (String(item.tool).startsWith("读取 ") || String(item.tool).startsWith("搜索 ") || String(item.tool).startsWith("查找 ") || String(item.tool).startsWith("查看") ? String(item.tool) : `调用工具：${item.tool}`) : "正在调用工具";
+        const toolFailed = status === "completed" && (item.success === false || Boolean(item.error));
+        const itemStatus = toolFailed ? "failed" : status;
+        const outputText = Array.isArray(item.contentItems)
+          ? item.contentItems.filter((c) => (c?.type === "inputText" || c?.type === "text") && c.text).map((c) => c.text).join("\n").slice(0, 16384)
+          : "";
+        const hasToolDetails = Boolean(outputText || item.error || (item.arguments && typeof item.arguments === "object" && Object.keys(item.arguments).length));
+        this.addActivity(assistant, "tool", label, itemStatus);
         this.upsertStream(assistant, item.id, {
-          kind: "tool", label, status,
+          kind: "tool", label, status: itemStatus,
+          ...(hasToolDetails ? {
+            details: {
+              tool: String(item.tool || ""),
+              arguments: item.arguments ?? null,
+              output: outputText,
+              error: item.error ? String(item.error) : "",
+              durationMs: Number.isInteger(item.durationMs) ? item.durationMs : null,
+            },
+          } : {}),
         });
         if (method === "item/completed") {
           this.captureToolImages(assistant, item).forEach((image, index) => {
@@ -2204,14 +2428,80 @@ class ChatService {
             });
           });
         }
-      } else if (item.type === "collabToolCall") {
-        const label = item.tool === "spawn_agent" ? "正在委派子任务"
-          : item.tool === "wait" ? "正在等待并行任务" : "正在协调并行任务";
-        this.addActivity(assistant, "collab", label, status);
+      } else if (item.type === "collabAgentToolCall" || item.type === "collabToolCall") {
+        const toolName = String(item.tool || "");
+        const roleLabel = item.role ? `（${String(item.role).slice(0, 30)}）` : "";
+        const collabLabels = {
+          spawnAgent: `委派子任务${roleLabel}`,
+          spawn_agent: `委派子任务${roleLabel}`,
+          sendInput: "向子任务发送输入",
+          sendMessage: "向子任务发送消息",
+          resumeAgent: "恢复子任务",
+          wait: "等待并行任务",
+          closeAgent: "结束子任务",
+          followupTask: "追加子任务",
+          interruptAgent: "中断子任务",
+          listAgents: "查看子任务状态",
+          run_workflow: "运行多智能体工作流",
+          swarm: "协调智能体团队",
+          define_subagent: "定义子代理",
+        };
+        const label = collabLabels[toolName] || `协调并行任务${toolName ? `：${toolName}` : ""}`;
+        const collabFailed = status === "completed" && (item.status === "failed" || item.agentStatus === "failed" || Boolean(item.error));
+        const itemStatus = collabFailed ? "failed" : status;
+        const hasCollabDetails = Boolean(item.prompt || item.output || item.error || item.model || item.agentsStates);
+        this.addActivity(assistant, "collab", label, itemStatus);
         this.upsertStream(assistant, item.id, {
-          kind: "collab", label, status,
-          agentStatus: String(item.agentStatus || ""),
+          kind: "collab", label, status: itemStatus,
+          agentStatus: String(item.agentStatus || item.status || ""),
+          ...(hasCollabDetails ? {
+            details: {
+              tool: toolName,
+              role: String(item.role || ""),
+              model: String(item.model || ""),
+              prompt: String(item.prompt || "").slice(0, 4000),
+              output: String(item.output || "").slice(0, 16384),
+              error: item.error ? String(item.error) : "",
+              durationMs: Number.isInteger(item.durationMs) ? item.durationMs : null,
+            },
+          } : {}),
         });
+      } else if (item.type === "subAgentActivity") {
+        const kindLabels = { started: "子代理已启动", interacted: "子代理交互中", interrupted: "子代理已中断", completed: "子代理已完成" };
+        const base = kindLabels[item.kind] || "子代理活动";
+        const suffix = item.agentPath ? `：${String(item.agentPath).slice(0, 40)}` : "";
+        const label = `${base}${suffix}`;
+        const itemStatus = item.kind === "completed" ? "completed" : item.kind === "interrupted" ? "failed" : status;
+        this.addActivity(assistant, "collab", label, itemStatus);
+        this.upsertStream(assistant, item.id, {
+          kind: "collab", label, status: itemStatus,
+        });
+      } else if (item.type === "reasoning") {
+        const summary = Array.isArray(item.summary) ? item.summary.map(String).filter(Boolean) : [];
+        const content = Array.isArray(item.content) ? item.content.map(String).filter(Boolean) : [];
+        const firstLine = (summary[0] || content[0] || "").split("\n").map((l) => l.replace(/^[#*\s]+/, "").trim()).find(Boolean) || "";
+        const label = firstLine ? `思考：${firstLine.slice(0, 60)}` : (status === "completed" ? "思考完成" : "正在思考");
+        if (summary.length || content.length || status === "running") {
+          this.upsertStream(assistant, item.id, {
+            kind: "reasoning",
+            label,
+            status,
+            ...(summary.length || content.length ? { details: { summary, content } } : {}),
+          });
+        }
+      } else if (item.type === "plan") {
+        const text = String(item.text || "").trim();
+        this.upsertStream(assistant, item.id, {
+          kind: "plan",
+          label: status === "completed" ? "执行计划已生成" : "正在制定执行计划",
+          status,
+          explanation: text.slice(0, 500),
+          ...(text ? { details: { text: text.slice(0, 64 * 1024) } } : {}),
+        });
+      } else if (item.type === "sleep") {
+        const label = status === "completed" ? "等待结束" : "正在等待定时任务";
+        this.addActivity(assistant, "tool", label, status);
+        this.upsertStream(assistant, item.id, { kind: "tool", label, status });
       } else if (item.type === "contextCompaction") {
         this.upsertStream(assistant, item.id, {
           kind: "compact", label: status === "completed" ? "上下文压缩完成" : "正在压缩上下文",
@@ -2231,7 +2521,8 @@ class ChatService {
         });
         if (review) active.finalResponse = review;
       } else if (item.type === "webSearch") {
-        const label = item.query ? `搜索：${String(item.query).slice(0, 100)}` : "正在查找最新资料";
+        const searchQuery = item.query || item.action?.query || item.action?.url || item.action?.pattern || "";
+        const label = searchQuery ? `搜索：${String(searchQuery).slice(0, 100)}` : "正在查找最新资料";
         this.addActivity(assistant, "web", label, status);
         this.upsertStream(assistant, item.id, {
           kind: "web", label, status,
@@ -2251,16 +2542,31 @@ class ChatService {
           }
         }
       } else if (["imageGeneration", "image_generation", "image_generation_end"].includes(item.type)) {
-        if (method === "item/completed") {
-          const image = this.captureGeneratedImage(assistant, item);
-          if (image) {
-            this.upsertStream(assistant, item.id, {
-              kind: "image",
-              imageId: image.id,
-              name: image.name,
-              mimeType: image.mimeType,
-              status: "completed",
-            });
+        if (method === "item/started") {
+          this.addActivity(assistant, "tool", "正在生成图片", "running");
+          this.upsertStream(assistant, `${item.id}-progress`, {
+            kind: "tool", label: "正在生成图片", status: "running",
+          });
+        } else if (method === "item/completed") {
+          const progressEntry = (assistant.stream || []).find((e) => e.id === `${item.id}-progress`);
+          if (progressEntry) progressEntry.status = item.failure ? "failed" : "completed";
+          if (item.failure) {
+            const failMsg = String(item.failure?.message || item.failure || "图片生成失败").slice(0, 120);
+            this.addActivity(assistant, "error", `图片生成失败：${failMsg}`, "failed");
+            if (progressEntry) progressEntry.label = `图片生成失败：${failMsg}`;
+          } else {
+            const image = this.captureGeneratedImage(assistant, item);
+            if (image) {
+              this.addActivity(assistant, "tool", "图片生成完成", "completed");
+              if (progressEntry) progressEntry.label = "图片生成完成";
+              this.upsertStream(assistant, item.id, {
+                kind: "image",
+                imageId: image.id,
+                name: image.name,
+                mimeType: image.mimeType,
+                status: "completed",
+              });
+            }
           }
         }
       } else if (item.type === "agentMessage") {
@@ -2378,11 +2684,11 @@ class ChatService {
     const parsedResponse = this.parsePreviewMarkers(response);
     if (success) {
       for (const previewPath of parsedResponse.paths) {
-        this.publishPreviewSnapshot(assistant, previewPath);
+        this.publishPreviewSnapshot(assistant, previewPath, conversation);
       }
     }
     const delivery = success
-      ? this.extractDeliveries(parsedResponse.text)
+      ? this.extractDeliveries(parsedResponse.text, conversation)
       : { text: parsedResponse.text, artifacts: [] };
     assistant.text = interrupted
       ? "已暂停本轮执行。已完成的修改和命令结果会保留。"
@@ -2454,11 +2760,21 @@ class ChatService {
     setImmediate(() => this.runNext());
   }
 
-  extractDeliveries(response) { return this._media().extractDeliveries(response); }
-  deliveryArtifact(requestedPath) { return this._media().deliveryArtifact(requestedPath); }
+  extractDeliveries(response, conversation = null) {
+    return this._media().extractDeliveries(response, conversation);
+  }
+  deliveryArtifact(requestedPath, conversation = null) {
+    return this._media().deliveryArtifact(requestedPath, conversation);
+  }
   mimeType(filePath) { return this._media().mimeType(filePath); }
-  downloadArtifact(res, conversationId, messageId, artifactId) {
-    return this._media().downloadArtifact(res, conversationId, messageId, artifactId);
+  downloadArtifact(reqOrRes, resOrConvId, conversationIdOrMsgId, messageIdOrArtId, maybeArtifactId) {
+    return this._media().downloadArtifact(reqOrRes, resOrConvId, conversationIdOrMsgId, messageIdOrArtId, maybeArtifactId);
+  }
+  issueArtifactDownloadToken(conversationId, messageId, artifactId) {
+    return this._media().issueArtifactDownloadToken(conversationId, messageId, artifactId);
+  }
+  downloadArtifactForToken(req, res, entry) {
+    return this._media().downloadArtifactForToken(req, res, entry);
   }
   previewArtifact(res, conversationId, messageId, artifactId) {
     return this._media().previewArtifact(res, conversationId, messageId, artifactId);
@@ -2475,7 +2791,7 @@ class ChatService {
     const conversation = this.readConversation(conversationId);
     const message = conversation?.messages.find((item) => item.id === messageId);
     const entry = message?.stream?.find((item) => item.id === entryId);
-    if (!entry?.details || !["command", "file"].includes(entry.kind)) {
+    if (!entry?.details || !["command", "file", "tool", "plan", "reasoning", "collab"].includes(entry.kind)) {
       this.sendJson(res, 404, { error: "这条过程记录没有可查看的详情" });
       return;
     }
@@ -2488,6 +2804,7 @@ module.exports = {
   ChatService,
   servePublicArtifactPreview,
   servePublicArtifactSource,
+  servePublicArtifactDownload,
   ADMIN_MODELS,
   NON_ADMIN_MODELS,
   ALL_MODELS,

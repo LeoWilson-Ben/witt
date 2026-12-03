@@ -37,10 +37,11 @@ const CLUSTER_SERVERS = [
     id: "tw-vpn",
     name: "台湾彰化 · VPN 节点",
     hostname: "tw-vpn",
+    gcpInstance: "tw-vpn",
     region: "台湾彰化",
     flag: "🇹🇼",
     provider: "GCP · asia-east1-b",
-    ip: "34.80.144.220",
+    ip: "35.185.131.81",
     spec: "2共享C / 1G / 10G",
     role: "Xray Reality 节点",
     isLocal: false,
@@ -62,6 +63,22 @@ const CLUSTER_SERVERS = [
     tcpChecks: [
       { label: "RustDesk ID", port: 21116 },
       { label: "RustDesk 中继", port: 21117 },
+    ],
+  },
+  {
+    id: "us-free-ubuntu",
+    name: "美国爱荷华 · 免费 Ubuntu",
+    hostname: "us-free-ubuntu",
+    gcpInstance: "us-free-ubuntu",
+    region: "美国爱荷华",
+    flag: "🇺🇸",
+    provider: "GCP · us-central1-a",
+    ip: "136.116.231.41",
+    spec: "2共享C / 1G / 30G",
+    role: "GCP Always Free 节点",
+    isLocal: false,
+    tcpChecks: [
+      { label: "SSH", port: 22 },
     ],
   },
 ];
@@ -112,69 +129,129 @@ function readLocalMetrics() {
   };
 }
 
+const GCP_IP_SYNC_COOLDOWN_MS = 5 * 60 * 1000;
+let lastGcpSyncAt = 0;
+let gcpSyncInFlight = null;
+
+async function syncGcpExternalIps() {
+  const now = Date.now();
+  if (gcpSyncInFlight) return gcpSyncInFlight;
+  if (now - lastGcpSyncAt < GCP_IP_SYNC_COOLDOWN_MS) return null;
+  lastGcpSyncAt = now;
+  gcpSyncInFlight = (async () => {
+    try {
+      const { stdout } = await run(
+        "/snap/bin/gcloud",
+        ["compute", "instances", "list", "--format=value(name,networkInterfaces[0].accessConfigs[0].natIP)"],
+        { timeout: 12000, maxBuffer: 65536 },
+      );
+      const map = Object.create(null);
+      for (const line of stdout.split(/\r?\n/)) {
+        const parts = line.trim().split(/\s+/);
+        if (parts.length >= 2 && /^\d{1,3}(?:\.\d{1,3}){3}$/.test(parts[1])) {
+          map[parts[0]] = parts[1];
+        }
+      }
+      return map;
+    } catch {
+      return null;
+    } finally {
+      gcpSyncInFlight = null;
+    }
+  })();
+  return gcpSyncInFlight;
+}
+
+async function probeSingleServer(server, { tcpProbe, unitProbe, localMetrics }) {
+  let checks = [];
+  let latencyMs = null;
+  let metrics = null;
+  if (server.isLocal) {
+    checks = await Promise.all((server.serviceChecks || []).map(async (item) => {
+      const state = await unitProbe(item.unit);
+      return { label: item.label, ok: state === "active", state };
+    }));
+    latencyMs = 0;
+    metrics = localMetrics();
+  } else {
+    checks = await Promise.all((server.tcpChecks || []).map(async (item) => {
+      const result = await tcpProbe(server.ip, item.port, 2500);
+      return { label: item.label, port: item.port, ok: Boolean(result.ok), latencyMs: result.latencyMs ?? null };
+    }));
+    const okLatencies = checks.map((c) => c.latencyMs).filter((ms) => Number.isFinite(ms));
+    latencyMs = okLatencies.length ? Math.min(...okLatencies) : null;
+  }
+  const okCount = checks.filter((c) => c.ok).length;
+  const status = checks.length === 0 ? "unknown"
+    : okCount === checks.length ? "online"
+    : okCount > 0 ? "degraded"
+    : "offline";
+  return {
+    id: server.id,
+    name: server.name,
+    hostname: server.hostname,
+    region: server.region,
+    flag: server.flag,
+    provider: server.provider,
+    ip: server.ip,
+    spec: server.spec,
+    role: server.role,
+    isLocal: Boolean(server.isLocal),
+    status,
+    latencyMs,
+    metrics,
+    checks,
+  };
+}
+
 async function probeServerCluster({
   servers = CLUSTER_SERVERS,
   tcpProbe = probeTcp,
   unitProbe = serviceState,
   localMetrics = readLocalMetrics,
+  gcpIpSync = null,
 } = {}) {
-  return Promise.all(servers.map(async (server) => {
-    let checks = [];
-    let latencyMs = null;
-    let metrics = null;
-    if (server.isLocal) {
-      checks = await Promise.all((server.serviceChecks || []).map(async (item) => {
-        const state = await unitProbe(item.unit);
-        return { label: item.label, ok: state === "active", state };
-      }));
-      latencyMs = 0;
-      metrics = localMetrics();
-    } else {
-      checks = await Promise.all((server.tcpChecks || []).map(async (item) => {
-        const result = await tcpProbe(server.ip, item.port, 2500);
-        return { label: item.label, port: item.port, ok: Boolean(result.ok), latencyMs: result.latencyMs ?? null };
-      }));
-      const okLatencies = checks.map((c) => c.latencyMs).filter((ms) => Number.isFinite(ms));
-      latencyMs = okLatencies.length ? Math.min(...okLatencies) : null;
+  const probeOpts = { tcpProbe, unitProbe, localMetrics };
+  const results = await Promise.all(servers.map((server) => probeSingleServer(server, probeOpts)));
+  if (typeof gcpIpSync === "function") {
+    const offlineGcpIndices = [];
+    for (let i = 0; i < servers.length; i += 1) {
+      if (!servers[i].isLocal && servers[i].gcpInstance && results[i].status === "offline") {
+        offlineGcpIndices.push(i);
+      }
     }
-    const okCount = checks.filter((c) => c.ok).length;
-    const status = checks.length === 0 ? "unknown"
-      : okCount === checks.length ? "online"
-      : okCount > 0 ? "degraded"
-      : "offline";
-    return {
-      id: server.id,
-      name: server.name,
-      hostname: server.hostname,
-      region: server.region,
-      flag: server.flag,
-      provider: server.provider,
-      ip: server.ip,
-      spec: server.spec,
-      role: server.role,
-      isLocal: Boolean(server.isLocal),
-      status,
-      latencyMs,
-      metrics,
-      checks,
-    };
-  }));
+    if (offlineGcpIndices.length > 0) {
+      const ipMap = await gcpIpSync();
+      if (ipMap && typeof ipMap === "object") {
+        await Promise.all(offlineGcpIndices.map(async (idx) => {
+          const server = servers[idx];
+          const freshIp = ipMap[server.gcpInstance];
+          if (freshIp && freshIp !== server.ip) {
+            server.ip = freshIp;
+            results[idx] = await probeSingleServer(server, probeOpts);
+          }
+        }));
+      }
+    }
+  }
+  return results;
 }
 
 // Status checks are read-only and demand-driven. Never return credential contents or
 // infer that a present file means authentication succeeded. Cache per user directory.
-async function workspaceOverview({ workDir = "", dataDir = "", includeAllServices = false } = {}) {
-  const key = JSON.stringify([workDir, dataDir, includeAllServices]);
+async function workspaceOverview({ workDir = "", dataDir = "", includeAllServices = false, clusterOnly = false } = {}) {
+  const key = JSON.stringify([workDir, dataDir, includeAllServices, clusterOnly]);
   const previous = cache.get(key);
-  if (previous && Date.now() - previous.at < 5000) return previous.promise;
+  const ttlMs = clusterOnly ? 25000 : 10000;
+  if (previous && Date.now() - previous.at < ttlMs) return previous.promise;
   const promise = (async () => {
     const resolvedWorkDir = path.resolve(workDir || "/nonexistent");
     const isXuanyu = resolvedWorkDir === "/data/xuanyu-build-console" || resolvedWorkDir.startsWith("/data/xuanyu-build-console/");
-    const services = await Promise.all(units.filter(([id]) => id !== "builder" || isXuanyu)
+    const services = clusterOnly ? [] : await Promise.all(units.filter(([id]) => id !== "builder" || isXuanyu)
       .map(async ([id, name, unit]) => ({ id, name, status: await serviceState(unit) })));
     const [discovery, serverCluster] = await Promise.all([
-      includeAllServices ? discoverServiceStatus() : Promise.resolve({ services, serviceDiscovery: { available: true, complete: true, scope: "limited" } }),
-      includeAllServices ? probeServerCluster() : Promise.resolve([]),
+      (includeAllServices && !clusterOnly) ? discoverServiceStatus() : Promise.resolve({ services, serviceDiscovery: { available: true, complete: !clusterOnly, scope: clusterOnly ? "cluster" : "limited" } }),
+      includeAllServices ? probeServerCluster({ gcpIpSync: syncGcpExternalIps }) : Promise.resolve([]),
     ]);
     const connections = [];
     if (isXuanyu) {

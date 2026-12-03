@@ -864,12 +864,21 @@
     bridge().requestUsage(state.activeId || "");
   }
 
-  function dismissBoot() {
+  function dismissBoot(immediate = false) {
     const boot = $("#bootScreen");
     if (!boot || boot.classList.contains("leaving")) return;
     bridge()?.contentReady?.(document.documentElement.dataset.themeMode || "light");
-    boot.classList.add("leaving");
-    setTimeout(() => boot.remove(), 520);
+    const finalize = () => {
+      if (!boot.isConnected || boot.classList.contains("leaving")) return;
+      boot.classList.add("leaving");
+      setTimeout(() => boot.remove(), 580);
+    };
+    if (!immediate && typeof window.__wittBootController?.requestDismiss === "function") {
+      window.__wittBootController.requestDismiss(finalize);
+      return;
+    }
+    window.__wittBootController?.skip?.();
+    finalize();
   }
 
   function applyPrincipalPolicy(principal = {}) {
@@ -2091,7 +2100,7 @@
   }
 
   function showActivation(message = "") {
-    dismissBoot();
+    dismissBoot(true);
     const gate = $("#authGate");
     gate.classList.add("open");
     gate.setAttribute("aria-hidden", "false");

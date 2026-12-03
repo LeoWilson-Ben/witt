@@ -107,6 +107,8 @@ deploy_web() {
     exit 1
   }
 
+  "$NODE_BIN" "$ROOT_DIR/scripts/web-assets.js" "$src_dir" --check
+
   echo "==> [release-all] Backing up $WEB_ROOT -> $backup_dir"
   cp -a "$WEB_ROOT" "$backup_dir"
 
@@ -121,6 +123,8 @@ deploy_web() {
 
   echo "==> [release-all] Syncing $src_dir -> $WEB_ROOT (preserving APK & update manifests)"
   if ! rsync -a --delete \
+      --filter 'P *.????????????????.js' \
+      --filter 'P *.????????????????.css' \
       --exclude 'update.json' \
       --exclude 'update-*.json' \
       --exclude 'witt-*.apk' \

@@ -37,6 +37,10 @@ function copyRecursive(src, dst) {
 console.log("==> 1. Building minified CSS bundles");
 run(NODE_BIN, [path.join(ROOT_DIR, "scripts/build-web-css.js")], ROOT_DIR);
 
+for (const template of [path.join(WEB_DIR, "index.html"), path.join(WEB_APP_DIR, "index.html")]) {
+  require("./web-assets").check(WEB_DIR, fs.readFileSync(template, "utf8"));
+}
+
 console.log("==> 2. Typechecking web-app (tsc --noEmit)");
 run(NPM_BIN, ["run", "typecheck"], WEB_APP_DIR);
 
@@ -76,3 +80,6 @@ const assetSummaries = fs.existsSync(assetsDir)
 
 console.log(`Copied ${copiedFiles} runtime assets into web-dist/`);
 console.log(`Vite bundles: ${assetSummaries.join(", ")}`);
+
+// Validate required runtime modules and generate cache-safe URLs from actual contents.
+require("./web-assets").finalize(DIST_DIR);

@@ -10,9 +10,52 @@ const MAX_ARTIFACT_BYTES = 500 * 1024 * 1024;
 const MAX_INLINE_IMAGE_BYTES = 25 * 1024 * 1024;
 const MAX_INLINE_PREVIEW_BYTES = 5 * 1024 * 1024;
 const ARTIFACT_PREVIEW_TTL_MS = 15 * 60 * 1000;
+const ARTIFACT_DOWNLOAD_TTL_MS = 15 * 60 * 1000;
 const TEXT_ARTIFACT_PATTERN = /\.(txt|md|markdown|csv|tsv|json|jsonl|js|mjs|cjs|ts|tsx|jsx|py|java|kt|dart|css|scss|html?|xml|svg|yaml|yml|log|sh|bash|sql|c|h|cpp|hpp|rs|go|rb|php|swift|toml|ini|conf|vue|svelte)$/i;
 
 const artifactPreviewTokens = new Map();
+const artifactDownloadTokens = new Map();
+
+function parseByteRange(rangeHeader, totalSize) {
+  if (!rangeHeader || typeof rangeHeader !== "string") return null;
+  const trimmed = rangeHeader.trim();
+  if (!trimmed.toLowerCase().startsWith("bytes=")) return null;
+  const spec = trimmed.slice(6).trim();
+  // Multi-range requests fall back to full 200 response for simplicity and broad proxy compatibility.
+  if (!spec || spec.includes(",")) return null;
+  const match = spec.match(/^(\d*)-(\d*)$/);
+  if (!match) return { invalid: true };
+  const [, rawStart, rawEnd] = match;
+  if (rawStart === "" && rawEnd === "") return { invalid: true };
+  if (totalSize === 0) return { invalid: true };
+  let start;
+  let end;
+  if (rawStart === "") {
+    const suffix = Number(rawEnd);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return { invalid: true };
+    start = Math.max(0, totalSize - suffix);
+    end = totalSize - 1;
+  } else {
+    start = Number(rawStart);
+    end = rawEnd === "" ? totalSize - 1 : Number(rawEnd);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
+        start < 0 || start >= totalSize || end < start) {
+      return { invalid: true };
+    }
+    end = Math.min(end, totalSize - 1);
+  }
+  return { start, end };
+}
+
+function servePublicArtifactDownload(req, res, token) {
+  const key = String(token || "");
+  const entry = artifactDownloadTokens.get(key);
+  if (!entry || entry.expiresAt <= Date.now()) {
+    if (entry) artifactDownloadTokens.delete(key);
+    return false;
+  }
+  return entry.service.downloadArtifactForToken(req, res, entry);
+}
 
 function servePublicArtifactPreview(res, token) {
   const entry = artifactPreviewTokens.get(String(token || ""));
@@ -60,19 +103,23 @@ class MediaArtifacts {
     const paths = [];
     const visible = [];
     for (const line of String(value || "").split("\n")) {
-      const match = line.trim().match(/^\[\[preview:(\/.+)\]\]$/);
+      const trimmed = line.trim();
+      const match = trimmed.match(/^\[\[preview:(\/.+)\]\]$/);
       if (match) {
         paths.push(match[1].trim());
-      } else if (!/^\s*\[\[preview:/.test(line)) {
+      } else if (!/^\s*\[\[preview:/.test(line) && !/^\s*\[\[ask:/.test(line)) {
         visible.push(line);
       }
     }
-    return { text: visible.join("\n").trim(), paths };
+    const text = visible.join("\n").replace(/\[\[ask:[\s\S]*?(?:\]\]|$)/g, "").trim();
+    return { text, paths };
   }
 
-  publishPreviewSnapshot(assistant, requestedPath) {
+  publishPreviewSnapshot(assistant, requestedPath, conversation = null) {
     const active = [...this.service.activeTurns.values()].find((turn) => turn.messageId === assistant.id);
-    const verified = this.service.deliveryArtifact(requestedPath);
+    const targetConversation = conversation
+      || (active?.conversationId ? this.service.readConversation(active.conversationId) : null);
+    const verified = this.service.deliveryArtifact(requestedPath, targetConversation);
     if (!verified || !TEXT_ARTIFACT_PATTERN.test(verified.name || "") ||
         verified.size > MAX_INLINE_PREVIEW_BYTES) return false;
     let source;
@@ -157,7 +204,7 @@ class MediaArtifacts {
     try {
       const sourcePath = fs.realpathSync(String(requestedPath || ""));
       const lower = sourcePath.toLowerCase();
-      const generatedImage = /^\/home\/ubuntu\/\.codex(?:-xuanyu)?\/generated_images\/[a-f0-9-]{36}\/[a-z0-9-]+\.(?:png|jpg|jpeg|webp|gif)$/i.test(sourcePath);
+      const generatedImage = /^\/(?:home\/ubuntu|var\/lib\/witt|root)\/(?:\.codex(?:-[a-z0-9_-]+)?|\.codex-accounts\/[a-z0-9_-]+)\/generated_images\/[a-f0-9-]{36}\/[a-z0-9._-]+\.(?:png|jpg|jpeg|webp|gif)$/i.test(sourcePath);
       if ((/(^|\/)(\.ssh|\.gnupg|\.aws|\.codex)(\/|$)/.test(lower) && !generatedImage) ||
           /(^|\/)(\.env($|\.)|[^/]*(token|credential|secret|private[_-]?key)[^/]*)$/.test(lower)) {
         return null;
@@ -337,19 +384,31 @@ class MediaArtifacts {
     return true;
   }
 
-  extractDeliveries(response) {
+  resolveDeliveryRoots(conversation = null) {
+    if (typeof this.service.deliveryRootsFor === "function") {
+      return this.service.deliveryRootsFor(conversation);
+    }
+    return Array.isArray(this.service.deliveryRoots) ? this.service.deliveryRoots : [];
+  }
+
+  extractDeliveries(response, conversation = null) {
     const lines = String(response || "").split("\n");
     const artifacts = [];
     const seenPaths = new Set();
     const visible = [];
     for (const line of lines) {
-      const match = line.trim().match(/^\[\[deliver:(\/.+)\]\]$/);
+      const match = line.trim().match(/^`?\[\[deliver:(\/.+)\]\]`?$/);
       if (!match) {
         visible.push(line);
         continue;
       }
-      const artifact = this.deliveryArtifact(match[1].trim());
-      if (artifact && !seenPaths.has(artifact.sourcePath)) {
+      const requested = match[1].trim();
+      const artifact = this.deliveryArtifact(requested, conversation);
+      if (!artifact) {
+        console.warn(`[witt] delivery rejected: ${requested}`);
+        continue;
+      }
+      if (!seenPaths.has(artifact.sourcePath)) {
         seenPaths.add(artifact.sourcePath);
         // Preserve delivered bytes when a later task overwrites a file with the same name.
         const directory = path.join(this.service.dataDir, ".witt-file-versions", artifact.id);
@@ -369,21 +428,25 @@ class MediaArtifacts {
     return { text: visible.join("\n").trim(), artifacts };
   }
 
-  deliveryArtifact(requestedPath) {
+  deliveryArtifact(requestedPath, conversation = null) {
     try {
       const sourcePath = fs.realpathSync(requestedPath);
-      if (!this.service.deliveryRoots.some((root) =>
+      const roots = this.resolveDeliveryRoots(conversation);
+      if (!roots.some((root) =>
         sourcePath === root || sourcePath.startsWith(`${root}${path.sep}`))) return null;
       const lower = sourcePath.toLowerCase();
-      if (/(^|\/)(\.ssh|\.gnupg|\.aws|\.codex)(\/|$)/.test(lower) ||
-          /(^|\/)(\.env($|\.)|[^/]*(token|credential|secret|private[_-]?key)[^/]*)$/.test(lower) ||
-          /\.(pem|key|p12|pfx)$/i.test(lower)) return null;
+      if (/(^|\/)(\.ssh|\.gnupg|\.aws|\.codex|\.codex-accounts|\.claude-witt|\.antigravity-witt)(\/|$)/.test(lower) ||
+          /(^|\/)(?:runtime\/auth|\.config\/drop-vault)(\/|$)/.test(lower) ||
+          /^\/(?:etc|proc|sys|dev|boot)(\/|$)/.test(lower) ||
+          /(^|\/)(\.env($|\.[^/]*)|[^/]*(token|credential|secret|private[_-]?key|accesskey|id_rsa|id_ed25519)[^/]*)$/.test(lower) ||
+          /\.(pem|key|p12|pfx|jks|keystore)$/i.test(lower)) return null;
       const stat = fs.statSync(sourcePath);
       if (!stat.isFile() || stat.size > MAX_ARTIFACT_BYTES) return null;
       return {
         id: crypto.randomUUID(),
         name: path.basename(sourcePath),
         size: stat.size,
+        mtimeMs: stat.mtimeMs,
         mimeType: this.mimeType(sourcePath),
         sourcePath,
       };
@@ -413,7 +476,156 @@ class MediaArtifacts {
     })[extension] || (TEXT_ARTIFACT_PATTERN.test(filePath) ? "text/plain" : "application/octet-stream");
   }
 
-  downloadArtifact(res, conversationId, messageId, artifactId) {
+  sendArtifactStream(req, res, artifact, verified) {
+    const method = String(req?.method || "GET").toUpperCase();
+    const total = verified.size;
+    const mtimeMs = Number.isFinite(verified.mtimeMs) ? verified.mtimeMs : Date.now();
+    const etag = `"${total.toString(16)}-${Math.floor(mtimeMs).toString(16)}"`;
+    const lastModified = new Date(mtimeMs).toUTCString();
+    const encoded = encodeURIComponent(artifact.name).replace(/['()]/g, escape);
+    const asciiFallback = String(artifact.name || "download")
+      .replace(/[^\x20-\x7e]/g, "_")
+      .replace(/["\\]/g, "_") || "download";
+    const baseHeaders = {
+      "Cache-Control": "private, no-cache",
+      "Accept-Ranges": "bytes",
+      "ETag": etag,
+      "Last-Modified": lastModified,
+      "Content-Type": artifact.mimeType || verified.mimeType,
+      "Content-Disposition": `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`,
+      "X-Content-Type-Options": "nosniff",
+    };
+
+    const ifRange = String(req?.headers?.["if-range"] || "").trim();
+    const rangeAllowed = !ifRange || ifRange === etag || ifRange === `W/${etag}` || ifRange === lastModified;
+    const parsedRange = rangeAllowed ? parseByteRange(req?.headers?.range, total) : null;
+
+    if (parsedRange?.invalid) {
+      res.writeHead(416, {
+        ...baseHeaders,
+        "Content-Range": `bytes */${total}`,
+        "Content-Length": 0,
+      });
+      res.end();
+      return;
+    }
+
+    if (method === "HEAD") {
+      if (parsedRange) {
+        const chunkLength = parsedRange.end - parsedRange.start + 1;
+        res.writeHead(206, {
+          ...baseHeaders,
+          "Content-Range": `bytes ${parsedRange.start}-${parsedRange.end}/${total}`,
+          "Content-Length": chunkLength,
+        });
+      } else {
+        res.writeHead(200, {
+          ...baseHeaders,
+          "Content-Length": total,
+        });
+      }
+      res.end();
+      return;
+    }
+
+    let streamOptions = { highWaterMark: 128 * 1024 };
+    if (parsedRange) {
+      const chunkLength = parsedRange.end - parsedRange.start + 1;
+      res.writeHead(206, {
+        ...baseHeaders,
+        "Content-Range": `bytes ${parsedRange.start}-${parsedRange.end}/${total}`,
+        "Content-Length": chunkLength,
+      });
+      streamOptions = { ...streamOptions, start: parsedRange.start, end: parsedRange.end };
+    } else {
+      res.writeHead(200, {
+        ...baseHeaders,
+        "Content-Length": total,
+      });
+    }
+
+    const stream = fs.createReadStream(verified.sourcePath, streamOptions);
+    stream.on("error", () => {
+      if (!res.destroyed) res.destroy();
+    });
+    res.on("close", () => {
+      if (!stream.destroyed) stream.destroy();
+    });
+    stream.pipe(res);
+  }
+
+  issueArtifactDownloadToken(conversationId, messageId, artifactId) {
+    const conversation = this.service.readConversation(conversationId);
+    const message = conversation?.messages.find((item) => item.id === messageId);
+    const artifact = message?.artifacts?.find((item) => item.id === artifactId);
+    if (!artifact?.sourcePath) return { errorStatus: 404, error: "交付文件不存在" };
+    const verified = this.deliveryArtifact(artifact.sourcePath, conversation);
+    if (!verified) return { errorStatus: 410, error: "交付文件已移动或不可下载" };
+    const now = Date.now();
+    for (const [token, entry] of artifactDownloadTokens) {
+      if (entry.expiresAt <= now) artifactDownloadTokens.delete(token);
+      else if (entry.service === this.service && entry.conversationId === conversationId &&
+          entry.messageId === messageId && entry.artifactId === artifactId) {
+        entry.expiresAt = now + ARTIFACT_DOWNLOAD_TTL_MS;
+        return {
+          token,
+          name: artifact.name,
+          size: verified.size,
+          mimeType: artifact.mimeType || verified.mimeType,
+          expiresAt: entry.expiresAt,
+        };
+      }
+    }
+    const token = crypto.randomBytes(32).toString("base64url");
+    const expiresAt = now + ARTIFACT_DOWNLOAD_TTL_MS;
+    artifactDownloadTokens.set(token, {
+      service: this.service,
+      conversationId,
+      messageId,
+      artifactId,
+      expiresAt,
+    });
+    return {
+      token,
+      name: artifact.name,
+      size: verified.size,
+      mimeType: artifact.mimeType || verified.mimeType,
+      expiresAt,
+    };
+  }
+
+  downloadArtifactForToken(req, res, entry) {
+    const conversation = this.service.readConversation(entry.conversationId);
+    const message = conversation?.messages.find((item) => item.id === entry.messageId);
+    const artifact = message?.artifacts?.find((item) => item.id === entry.artifactId);
+    if (!artifact?.sourcePath) {
+      this.service.sendJson(res, 404, { error: "交付文件不存在" });
+      return true;
+    }
+    const verified = this.deliveryArtifact(artifact.sourcePath, conversation);
+    if (!verified) {
+      this.service.sendJson(res, 410, { error: "交付文件已移动或不可下载" });
+      return true;
+    }
+    // Extend token TTL while an active download / resume is in progress.
+    entry.expiresAt = Math.max(entry.expiresAt, Date.now() + ARTIFACT_DOWNLOAD_TTL_MS);
+    this.sendArtifactStream(req, res, artifact, verified);
+    return true;
+  }
+
+  downloadArtifact(reqOrRes, resOrConvId, conversationIdOrMsgId, messageIdOrArtId, maybeArtifactId) {
+    let req = null;
+    let res = reqOrRes;
+    let conversationId = resOrConvId;
+    let messageId = conversationIdOrMsgId;
+    let artifactId = messageIdOrArtId;
+    if (maybeArtifactId !== undefined) {
+      req = reqOrRes;
+      res = resOrConvId;
+      conversationId = conversationIdOrMsgId;
+      messageId = messageIdOrArtId;
+      artifactId = maybeArtifactId;
+    }
     const conversation = this.service.readConversation(conversationId);
     const message = conversation?.messages.find((item) => item.id === messageId);
     const artifact = message?.artifacts?.find((item) => item.id === artifactId);
@@ -421,22 +633,12 @@ class MediaArtifacts {
       this.service.sendJson(res, 404, { error: "交付文件不存在" });
       return;
     }
-    const verified = this.deliveryArtifact(artifact.sourcePath);
+    const verified = this.deliveryArtifact(artifact.sourcePath, conversation);
     if (!verified) {
       this.service.sendJson(res, 410, { error: "交付文件已移动或不可下载" });
       return;
     }
-    const encoded = encodeURIComponent(artifact.name).replace(/['()]/g, escape);
-    res.writeHead(200, {
-      "Cache-Control": "no-store",
-      "Content-Type": artifact.mimeType || verified.mimeType,
-      "Content-Length": verified.size,
-      "Content-Disposition": `attachment; filename*=UTF-8''${encoded}`,
-      "X-Content-Type-Options": "nosniff",
-    });
-    const stream = fs.createReadStream(verified.sourcePath);
-    stream.on("error", () => res.destroy());
-    stream.pipe(res);
+    this.sendArtifactStream(req, res, artifact, verified);
   }
 
   previewArtifact(res, conversationId, messageId, artifactId) {
@@ -449,7 +651,7 @@ class MediaArtifacts {
     const message = conversation?.messages.find((item) => item.id === messageId);
     const artifact = message?.artifacts?.find((item) => item.id === artifactId);
     if (!artifact) return false;
-    this.sendArtifactPreview(res, artifact);
+    this.sendArtifactPreview(res, artifact, conversation);
     return true;
   }
 
@@ -465,7 +667,7 @@ class MediaArtifacts {
       ];
       const artifact = candidates.find((item) => item.id === entry.artifactId);
       if (!artifact) continue;
-      this.sendArtifactPreview(res, artifact);
+      this.sendArtifactPreview(res, artifact, conversation);
       return true;
     }
     artifactPreviewTokens.delete([...artifactPreviewTokens.entries()]
@@ -484,15 +686,16 @@ class MediaArtifacts {
         ...(message?.livePreview ? [message.livePreview] : []),
       ];
       const artifact = candidates.find((item) => item.id === entry.artifactId);
-      if (artifact) return artifact;
+      if (artifact) return { artifact, conversation };
     }
     return null;
   }
 
   sourceArtifactForToken(res, entry) {
-    const artifact = this.artifactForToken(entry);
-    if (!artifact) return false;
-    const verified = this.deliveryArtifact(artifact.sourcePath);
+    const found = this.artifactForToken(entry);
+    if (!found) return false;
+    const { artifact, conversation } = found;
+    const verified = this.deliveryArtifact(artifact.sourcePath, conversation);
     if (!verified || !TEXT_ARTIFACT_PATTERN.test(artifact.name || "") ||
         verified.size > MAX_INLINE_PREVIEW_BYTES) return false;
     let source;
@@ -508,13 +711,13 @@ class MediaArtifacts {
     return true;
   }
 
-  sendArtifactPreview(res, artifact) {
+  sendArtifactPreview(res, artifact, conversation = null) {
     const extension = path.extname(String(artifact?.name || "")).toLowerCase();
     if (!artifact?.sourcePath || !TEXT_ARTIFACT_PATTERN.test(artifact.name || "")) {
       this.service.sendJson(res, 404, { error: "该交付文件不支持预览" });
       return;
     }
-    const verified = this.deliveryArtifact(artifact.sourcePath);
+    const verified = this.deliveryArtifact(artifact.sourcePath, conversation);
     if (!verified) {
       this.service.sendJson(res, 410, { error: "交付文件已移动或不可预览" });
       return;
@@ -556,11 +759,14 @@ class MediaArtifacts {
 
 module.exports = {
   MediaArtifacts,
+  parseByteRange,
   servePublicArtifactPreview,
   servePublicArtifactSource,
+  servePublicArtifactDownload,
   TEXT_ARTIFACT_PATTERN,
   MAX_ARTIFACT_BYTES,
   MAX_INLINE_IMAGE_BYTES,
   MAX_INLINE_PREVIEW_BYTES,
   ARTIFACT_PREVIEW_TTL_MS,
+  ARTIFACT_DOWNLOAD_TTL_MS,
 };

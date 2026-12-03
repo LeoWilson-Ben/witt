@@ -104,7 +104,7 @@ async function main() {
   emit({ event: "step_update", step_update: { step_index: 7, state: "DONE", step_type: "agent_response" } });
   emit({ event: "result", result: { conversation_id: "11111111-2222-3333-4444-555555555555", status: "SUCCESS", response: "最终回复" } });
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(child.stdinEnded, true, "stdin should close after all expected results arrive");
+  assert.equal(child.stdinEnded, false, "warm antigravity process should stay open for fast next turn");
 
   const completed = events.find((e) => e.method === "turn/completed");
   assert.ok(completed && completed.params.turn.status === "completed");
@@ -129,7 +129,20 @@ async function main() {
     /no active turn/i
   );
 
-  // 3. Non-effort model slug omits --effort flag
+  // 2b. Second turn with same model/effort reuses warm process without spawning
+  await client.request("turn/start", {
+    threadId: thread.id,
+    model: "gemini:gemini-4-neon",
+    effort: "medium",
+    input: [{ type: "text", text: "Follow up fast" }],
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(spawned.length, 1, "same model/effort should reuse warm process");
+  assert.equal(child.stdinChunks.length, 3, "warm turn should write directly to existing stdin");
+  emit({ event: "result", result: { conversation_id: "11111111-2222-3333-4444-555555555555", status: "SUCCESS", response: "快速回复" } });
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 3. Non-effort model slug retires warm process and omits --effort flag
   await client.request("turn/start", {
     threadId: thread.id,
     model: "gemini:gemini-pro-orchestrator-neon",
@@ -137,6 +150,7 @@ async function main() {
     input: [{ type: "text", text: "Hi" }],
   });
   await new Promise((r) => setTimeout(r, 20));
+  assert.equal(child.stdinEnded, true, "switching model should retire previous warm process");
   assert.equal(spawned.length, 2);
   assert.equal(spawned[1].args.includes("--effort"), false, "non-effort slug must not pass --effort");
 

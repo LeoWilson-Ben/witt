@@ -28,6 +28,8 @@ final class WittBridgeDispatcher {
                 case "contentReady": webBridge.contentReady(args.optString(0, "light")); break;
                 case "requestAuthStatus": webBridge.requestAuthStatus(); break;
                 case "activateInvite": webBridge.activateInvite(args.optString(0)); break;
+                case "pairJoin": webBridge.pairJoin(args.optString(0), args.optBoolean(1, true)); break;
+                case "logoutDevice": webBridge.logoutDevice(); break;
                 case "requestAdminDevices": webBridge.requestAdminDevices(); break;
                 case "requestCodexAccounts": webBridge.requestCodexAccounts(); break;
                 case "startCodexLogin": webBridge.startCodexLogin(args.optString(0)); break;

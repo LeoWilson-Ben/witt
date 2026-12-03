@@ -49,7 +49,7 @@ class ClaudeAccountService {
   }
   async account(owner, fresh = false) {
     const cached = this.cached.get(owner);
-    if (!fresh && cached && Date.now() - cached.at < 10_000) return cached.value;
+    if (!fresh && cached && Date.now() - cached.at < 300_000) return cached.value;
     const value = await new Promise((resolve) => {
       let output = "", done = false;
       const child = this.spawn(this.bin, ["auth", "status", "--json"], {

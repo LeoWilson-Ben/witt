@@ -18,6 +18,7 @@ function createSessionContext({
   codexProfiles,
   remoteWorkspaceService,
   providerRuntimeFor,
+  downloadOrigin,
   sendJson,
   readJsonBody,
 }) {
@@ -83,6 +84,7 @@ function createSessionContext({
       codexProfiles,
       remoteWorkspaceService,
       providerRuntime: providerRuntimeFor(principal.userId),
+      downloadOrigin,
       allowedCodexProfiles: principal.admin
         ? Object.keys(codexProfiles)
         : (principal.codexProfiles || ["default"]),

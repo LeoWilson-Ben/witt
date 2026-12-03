@@ -54,9 +54,9 @@
 
   function serverStateLabel(st) {
     const map = {
-      ready: "Codemagic · 就绪",
-      queued: "Codemagic · 排队中",
-      unconfigured: "Codemagic · 等待账号授权",
+      ready: "GitHub Actions · 就绪",
+      queued: "GitHub Actions · 排队中",
+      unconfigured: "GitHub Actions · 等待授权",
       stopped: "已自动关机",
       stopping: "关机中…",
       pending: "开机中…",
@@ -216,7 +216,7 @@
           <div class="xb-meta-list">
             <div class="xb-meta-item">
               <span>构建平台</span>
-              <b data-xb-el="android-srv">Codemagic · 就绪</b>
+              <b data-xb-el="android-srv">GitHub Actions · 就绪</b>
             </div>
             <div class="xb-meta-item">
               <span>最新提交</span>
@@ -361,7 +361,7 @@
     }
 
     const aSrvEl = $('[data-xb-el="android-srv"]', body);
-    if (aSrvEl) aSrvEl.textContent = srv.provider === "codemagic" && srv.state === "running" ? "Codemagic · 构建中" : serverStateLabel(srv.state);
+    if (aSrvEl) aSrvEl.textContent = srv.provider === "github-actions" && srv.state === "running" ? "GitHub Actions · 构建中" : serverStateLabel(srv.state);
 
     const aCommitEl = $('[data-xb-el="android-commit"]', body);
     if (aCommitEl) {
@@ -653,7 +653,7 @@
         try {
           const targetCommit = btn.dataset.commit || overviewData?.android?.latestCommit;
           const res = await api("/api/build/trigger", "POST", { commit: targetCommit });
-          toast(res.message || "已提交 Codemagic 免费构建");
+          toast(res.message || "已提交 GitHub Actions 构建");
           await refreshOverview(false);
         } catch (err) {
           toast(err.message);

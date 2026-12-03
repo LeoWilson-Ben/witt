@@ -512,6 +512,13 @@ public class MainActivity extends Activity {
         }
         @JavascriptInterface public void requestAuthStatus() { apiClient.requestAuthStatus(); }
         @JavascriptInterface public void activateInvite(String code) { apiClient.activateInvite(code); }
+        @JavascriptInterface public void pairJoin(String pairCode, boolean mergeData) {
+            apiClient.pairJoin(pairCode, mergeData);
+        }
+        @JavascriptInterface public void logoutDevice() {
+            eventStream.unsubscribe();
+            apiClient.logoutDevice();
+        }
         @JavascriptInterface public String getCacheScope() { return authStore.cacheScope(); }
         @JavascriptInterface public boolean hasBundledLumoraMedia() { return true; }
         @JavascriptInterface public void requestAdminDevices() {

@@ -307,7 +307,7 @@ class UserWorkspace {
   }catch(error){reply(400,{error:String(error.message).slice(0,200)});}});return true;
  }
  async artifactContent(res,id,messageId,artifactId,page=1){const s=this.service,c=s.readConversation(id),message=c?.messages.find(m=>m.id===messageId),artifact=message?.artifacts?.find(a=>a.id===artifactId);if(!artifact){s.sendJson(res,404,{error:'文件不存在'});return;}
-  const verified=s.deliveryArtifact(artifact.sourcePath);if(!verified){s.sendJson(res,410,{error:'文件已移动或不可预览'});return;}
+  const verified=s.deliveryArtifact(artifact.sourcePath,c);if(!verified){s.sendJson(res,410,{error:'文件已移动或不可预览'});return;}
   const text=/\.(txt|md|csv|json|js|ts|tsx|jsx|py|java|kt|dart|css|html|xml|yaml|yml|log|sh|sql|c|h|cpp|rs|go)$/i.test(artifact.name),pdf=/\.pdf$/i.test(artifact.name),image=/^image\//.test(verified.mimeType);
   const limit=text?512*1024:pdf?20*1024*1024:image?10*1024*1024:0;if(!limit){s.sendJson(res,415,{error:'此类型请下载后查看'});return;}if(verified.size>limit){s.sendJson(res,413,{error:'文件较大，请下载后查看'});return;}
   if(pdf){

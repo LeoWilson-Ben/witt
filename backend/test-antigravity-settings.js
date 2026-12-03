@@ -30,8 +30,13 @@ try{
  const androidPatch=()=>{const res={};service.updateConversationSettings({body:{model:'gemini:gemini-neon',reasoning:'xhigh',accessMode:'read-only'}},res,blank.id);return res;};
  let android=androidPatch();assert.equal(android.status,200);assert.equal(android.body.conversation.codexProfile,'antigravity');
  const saved=service.readConversation(blank.id);saved.codexProfile='default';saved.codexThreadId='existing-context';service.writeConversation(saved);
- assert.equal(androidPatch().status,409);
- saved.codexThreadId=null;service.writeConversation(saved);service.allowedCodexProfiles.delete('antigravity');
+ const switched=androidPatch();
+ assert.equal(switched.status,200);
+ assert.equal(switched.body.conversation.codexProfile,'antigravity');
+ const reloaded=service.readConversation(blank.id);
+ assert.equal(reloaded.codexThreadId,null);
+ assert.equal(reloaded.replayHistoryOnNextTurn,true);
+ reloaded.codexProfile='default';reloaded.codexThreadId=null;service.writeConversation(reloaded);service.allowedCodexProfiles.delete('antigravity');
  assert.equal(androidPatch().status,403);
  console.log('PASS model-specific efforts, model switches, default-only models, access preservation and invalid-setting rejection');
 }finally{service.store.close();}

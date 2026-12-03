@@ -20,8 +20,9 @@ const { createLicreRouter } = require("./routes/licre-routes");
 const { createCodexRouter } = require("./routes/codex-routes");
 const { createBrowserRouter } = require("./routes/browser-routes");
 const { AuthService } = require("./auth-service");
+const { mergeUserAccounts } = require("./account-merge-service");
 const {
-  ChatService, servePublicArtifactPreview, servePublicArtifactSource,
+  ChatService, servePublicArtifactPreview, servePublicArtifactSource, servePublicArtifactDownload,
 } = require("./chat-service");
 const { CodexAccountService } = require("./codex-account-service");
 const { ClaudeAccountService } = require("./claude-account-service");
@@ -50,6 +51,7 @@ const {
   codexProfiles,
   allowedBrowserOrigins,
   serverMigrationTargetUrl,
+  downloadOrigin,
   licreBuildDir,
   licreConsoleDir,
   xuanyuPreviewDir,
@@ -110,13 +112,24 @@ const chatService = new ChatService({
   readJsonBody,
   codexProfiles,
   remoteWorkspaceService,
+  downloadOrigin,
 });
+const userChatServices = new Map();
 const authService = new AuthService({
   dir: authDir,
   sendJson,
   readJsonBody,
+  getCodexProfileIds: () => Object.keys(codexProfiles),
   serverMigrationTargetUrl,
   serverMigrationTokenFile: tokenFile,
+  mergeAccounts: (params) => mergeUserAccounts({
+    usersDir,
+    backupsDir: "/var/lib/witt/backups",
+    authService,
+    userChatServices,
+    claudeRoot: "/home/ubuntu/.claude-witt",
+    ...params,
+  }),
 });
 const windowsNodeService = new WindowsNodeService({ dir: authDir, sendJson, readJsonBody });
 const isProviderAuthorized = (ticket) => {
@@ -154,8 +167,41 @@ const providerRuntimeFor = (owner) => new ProviderRuntime({
 chatService.providerRuntime = providerRuntimeFor("legacy");
 const codexAccountService = new CodexAccountService({
   codexBin,
+  workDir: codexWorkDir,
   profiles: Object.fromEntries(Object.entries(codexProfiles).filter(([, profile]) => !profile.provider)),
   sendJson,
+  onProfilesChanged({ added, removed, refreshed }) {
+    if (added?.id) {
+      codexProfiles[added.id] = added;
+      chatService.codexProfiles[added.id] = added;
+      chatService.allowedCodexProfiles.add(added.id);
+      for (const service of userChatServices.values()) {
+        service.codexProfiles[added.id] = added;
+        if (service.serverAdministrator) service.allowedCodexProfiles.add(added.id);
+      }
+    }
+    if (refreshed) {
+      chatService.capabilityCache.delete(refreshed);
+      chatService.usageCache?.delete?.(refreshed);
+      for (const service of userChatServices.values()) {
+        service.capabilityCache.delete(refreshed);
+        service.usageCache?.delete?.(refreshed);
+      }
+    }
+    if (removed) {
+      delete codexProfiles[removed];
+      delete chatService.codexProfiles[removed];
+      chatService.allowedCodexProfiles.delete(removed);
+      chatService.capabilityCache.delete(removed);
+      chatService.usageCache?.delete?.(removed);
+      for (const service of userChatServices.values()) {
+        delete service.codexProfiles[removed];
+        service.allowedCodexProfiles.delete(removed);
+        service.capabilityCache.delete(removed);
+        service.usageCache?.delete?.(removed);
+      }
+    }
+  },
 });
 const handleCodexAndFailover = createCodexRouter({
   codexAccountService,
@@ -165,7 +211,6 @@ const handleCodexAndFailover = createCodexRouter({
   claimStandby,
   sendJson,
 });
-const userChatServices = new Map();
 sessionContext = createSessionContext({
   token,
   authService,
@@ -178,6 +223,7 @@ sessionContext = createSessionContext({
   codexProfiles,
   remoteWorkspaceService,
   providerRuntimeFor,
+  downloadOrigin,
   sendJson,
   readJsonBody,
 });
@@ -213,6 +259,12 @@ const server = http.createServer((req, res) => {
   if (req.method === "GET" && publicSourceMatch) {
     if (servePublicArtifactSource(res, publicSourceMatch[1])) return;
     sendJson(res, 404, { error: "Artifact 源码已失效，请刷新对话后重试" });
+    return;
+  }
+  const publicDownloadMatch = url.pathname.match(/^\/chat\/artifact-downloads\/([A-Za-z0-9_-]{32,128})$/);
+  if ((req.method === "GET" || req.method === "HEAD") && publicDownloadMatch) {
+    if (servePublicArtifactDownload(req, res, publicDownloadMatch[1])) return;
+    sendJson(res, 404, { error: "下载链接已失效，请重新点击下载" });
     return;
   }
   const compatiblePreviewMatch = url.pathname.match(

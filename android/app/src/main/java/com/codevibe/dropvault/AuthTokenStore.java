@@ -75,6 +75,14 @@ final class AuthTokenStore {
         return true;
     }
 
+    void clearTokenAndResetDevice() {
+        authPreferences().edit()
+            .remove(KEY_TOKEN_V2)
+            .remove(KEY_TOKEN_LEGACY)
+            .putString(KEY_DEVICE_ID, UUID.randomUUID().toString())
+            .commit();
+    }
+
     String cacheScope() {
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256")

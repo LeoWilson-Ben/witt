@@ -249,6 +249,7 @@ class ConversationStore {
   }
 
   listMetadata() {
+    if (this.closed) return [];
     const values = new Map();
     for (const row of this.selectMetadata.all()) {
       try { values.set(row.id, this.metadata(this.cache.get(row.id) || JSON.parse(row.payload_json))); }
@@ -351,6 +352,8 @@ class ConversationStore {
   }
 
   close() {
+    if (this.closed) return;
+    this.closed = true;
     for (const entry of this.pendingSaves.values()) clearTimeout(entry.timer);
     for (const conversation of this.cache.values()) this.persist(conversation);
     this.pendingSaves.clear();

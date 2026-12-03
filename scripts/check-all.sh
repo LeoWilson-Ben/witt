@@ -34,8 +34,12 @@ echo "Syntax checks done (passed=$passed, failed=$failed)"
 # Fast, self-contained unit & regression tests (excludes browser/live-server
 # tests and legacy pre-equal-permissions / hardcoded-/home/ubuntu tests).
 UNIT_TESTS=(
+  tests/web-assets-check.cjs
+  tests/artifact-download-resume-check.cjs
+  tests/delivery-roots-check.cjs
   backend/test-account-capabilities.js
   backend/test-antigravity-messaging.js
+  backend/test-protocol-compat.js
   backend/test-antigravity-quota.js
   backend/test-antigravity-settings.js
   backend/test-chat-history-regressions.js
@@ -51,11 +55,13 @@ UNIT_TESTS=(
   tests/account-list-check.cjs
   tests/antigravity-open-login-check.cjs
   tests/auth-service-check.cjs
+  tests/multi-device-sync-check.cjs
   tests/chat-approval-check.cjs
   tests/conversation-model-badge-check.cjs
   tests/device-notes-check.cjs
   tests/execution-isolation-check.cjs
   tests/invite-permission-check.cjs
+  tests/selection-quote-check.cjs
   tests/service-status-check.cjs
   tests/sqlite-store-coalescing-check.cjs
 )

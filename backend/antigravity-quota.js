@@ -40,8 +40,8 @@ function summarizeQuota(value) {
   const groups = Array.isArray(value.groups) ? value.groups : [];
   const primaryGroup = groups.find((g) => g.family === 'gemini') || groups[0];
   const buckets = Array.isArray(primaryGroup?.buckets) ? primaryGroup.buckets : [];
-  const fiveHourBucket = buckets.find((b) => b.window === '5h');
-  const weeklyBucket = buckets.find((b) => b.window === 'weekly');
+  const fiveHourBucket = buckets.find((b) => b.window === '5h' && !b.disabled);
+  const weeklyBucket = buckets.find((b) => b.window === 'weekly' && !b.disabled);
   return {
     available: true,
     fiveHour: typeof fiveHourBucket?.remainingPercent === 'number' ? Math.round(fiveHourBucket.remainingPercent) : null,

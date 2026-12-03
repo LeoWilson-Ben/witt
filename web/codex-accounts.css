@@ -116,6 +116,45 @@
   background: linear-gradient(135deg, #7654ec, #3181ec);
 }
 
+.codex-account-card button.danger {
+  color: #c6364b;
+  background: rgba(217, 56, 80, .1);
+  box-shadow: none;
+}
+
+.codex-account-card button.new-chat.active-seat {
+  color: #0f766e;
+  background: rgba(16, 185, 129, .18);
+}
+
+.quota-switch-row {
+  flex-direction: column;
+  align-items: flex-start !important;
+  gap: 10px;
+}
+
+.quota-switch-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+}
+
+.quota-switch-btn {
+  border: 0;
+  border-radius: 12px;
+  padding: 8px 13px;
+  font: 600 12px/1 system-ui, sans-serif;
+  color: #fff;
+  background: linear-gradient(135deg, #7c3aed, #287ee6);
+  cursor: pointer;
+}
+
+.quota-switch-btn.secondary {
+  color: #6842bf;
+  background: rgba(124, 58, 237, .12);
+}
+
 @media (max-width: 430px) {
   .codex-account-card { grid-template-columns: 44px minmax(0, 1fr); }
   .codex-account-card > .codex-account-avatar { width: 44px; height: 44px; border-radius: 15px; }

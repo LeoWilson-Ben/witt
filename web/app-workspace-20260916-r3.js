@@ -64,6 +64,8 @@
     pausing: false,
     activeTool: null,
     lastSubmittedText: "",
+    lastSubmittedQuoteId: "",
+    quotedReply: null,
     supports21: false,
     nativeInitialized: false,
     nativeVersion: "",
@@ -111,6 +113,7 @@
     loadingOlder: false,
     olderRequest: null,
     attachmentDrafts: new Map(),
+    quoteDrafts: new Map(),
     sendRequest: null,
   };
   let mathLoading = false;
@@ -144,6 +147,207 @@
     return `witt_draft:${state.cacheScope || "device"}:${id || "new"}`;
   }
 
+  function quoteDraftKey(id = state.activeId) {
+    return `witt_quote_draft:${state.cacheScope || "device"}:${id || "new"}`;
+  }
+
+  const MAX_QUOTE_CHARS = 1600;
+  let pendingSelectionQuote = null;
+  let selectionQuoteTimer = null;
+  let selectionBarInteracting = false;
+  let selectionBarInteractTimer = null;
+
+  function normalizeQuoteText(raw) {
+    const cleaned = String(raw || "")
+      .replace(/\r\n?/g, "\n")
+      .replace(/\u00a0/g, " ")
+      .replace(/\n{3,}/g, "\n\n")
+      .replace(/```/g, "``\u200b`")
+      .trim();
+    if (!cleaned) return "";
+    if (cleaned.length <= MAX_QUOTE_CHARS) return cleaned;
+    return `${cleaned.slice(0, MAX_QUOTE_CHARS - 1).trimEnd()}…`;
+  }
+
+  function composeQuotedMessageText(quoteText, replyText = "") {
+    const normalizedQuote = normalizeQuoteText(quoteText);
+    const trimmedReply = String(replyText || "").trim();
+    if (!normalizedQuote) return trimmedReply;
+    const quotedBlock = normalizedQuote
+      .split("\n")
+      .map((line) => (line.trim() ? `> ${line}` : ">"))
+      .join("\n");
+    return trimmedReply ? `${quotedBlock}\n\n${trimmedReply}` : quotedBlock;
+  }
+
+  function extractLeadingQuote(rawText) {
+    const source = String(rawText || "").replace(/\r\n?/g, "\n");
+    const lines = source.split("\n");
+    if (!lines.length || !/^\s*>\s?/.test(lines[0])) return null;
+    const quoteLines = [];
+    let index = 0;
+    while (index < lines.length && /^\s*>\s?/.test(lines[index])) {
+      quoteLines.push(lines[index].replace(/^\s*>\s?/, ""));
+      index += 1;
+    }
+    if (index >= lines.length || lines[index].trim() !== "") return null;
+    while (index < lines.length && lines[index].trim() === "") index += 1;
+    const bodyText = lines.slice(index).join("\n").trim();
+    const quoteText = normalizeQuoteText(quoteLines.join("\n"));
+    if (!quoteText || !bodyText) return null;
+    return { quoteText, bodyText };
+  }
+
+  function formatSelectionSnippet(text) {
+    const singleLine = String(text || "").replace(/\s+/g, " ").trim();
+    if (!singleLine) return "";
+    const clipped = singleLine.length > 72 ? `${singleLine.slice(0, 71).trimEnd()}…` : singleLine;
+    return `“${clipped}”`;
+  }
+
+  function renderComposerQuote() {
+    const strip = $("#composerQuoteStrip");
+    if (!strip) return;
+    const quote = state.quotedReply;
+    if (!quote || !quote.text) {
+      strip.hidden = true;
+      $("#composerQuoteBody")?.classList.remove("expanded");
+      return;
+    }
+    const meta = $("#composerQuoteMeta");
+    const textEl = $("#composerQuoteText");
+    if (meta) meta.textContent = quote.role === "user" ? "引用你的消息" : "引用助手回复";
+    if (textEl) textEl.textContent = quote.text;
+    $("#composerQuoteBody")?.classList.remove("expanded");
+    strip.hidden = false;
+  }
+
+  function setQuotedReply(quote, options = {}) {
+    const normalized = quote && quote.text ? normalizeQuoteText(quote.text) : "";
+    if (!normalized) {
+      state.quotedReply = null;
+    } else {
+      state.quotedReply = {
+        id: quote.id || (typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `q-${Date.now()}`),
+        text: normalized,
+        role: quote.role === "user" ? "user" : "assistant",
+        messageId: String(quote.messageId || ""),
+      };
+    }
+    renderComposerQuote();
+    if (options.save !== false) saveDraft();
+  }
+
+  function hideSelectionQuoteBar() {
+    clearTimeout(selectionQuoteTimer);
+    selectionQuoteTimer = null;
+    pendingSelectionQuote = null;
+    const bar = $("#selectionQuoteBar");
+    if (bar) bar.hidden = true;
+  }
+
+  function markSelectionBarInteracting() {
+    selectionBarInteracting = true;
+    clearTimeout(selectionBarInteractTimer);
+    selectionBarInteractTimer = setTimeout(() => {
+      selectionBarInteracting = false;
+    }, 700);
+  }
+
+  function elementFromSelectionNode(node) {
+    if (!node) return null;
+    return node.nodeType === 1 ? node : node.parentElement;
+  }
+
+  function extractMessageSelectionQuote() {
+    const list = $("#messageList");
+    if (!list || !state.authenticated) return null;
+    const activeEl = document.activeElement;
+    if (activeEl && (activeEl.tagName === "TEXTAREA" || activeEl.tagName === "INPUT")) {
+      const start = Number(activeEl.selectionStart);
+      const end = Number(activeEl.selectionEnd);
+      if (Number.isFinite(start) && Number.isFinite(end) && start !== end) return null;
+    } else if (activeEl?.isContentEditable) {
+      return null;
+    }
+    const selection = window.getSelection?.();
+    if (!selection || selection.isCollapsed || selection.rangeCount < 1) return null;
+    const range = selection.getRangeAt(0);
+    const startEl = elementFromSelectionNode(range.startContainer);
+    const endEl = elementFromSelectionNode(range.endContainer);
+    const ancestorEl = elementFromSelectionNode(range.commonAncestorContainer);
+    if (!startEl || !endEl || !list.contains(startEl) || !list.contains(endEl)) return null;
+    const ignoredSelector = ".message-actions, .research-plan-actions, .message-artifact-card, button";
+    if (ancestorEl?.closest(ignoredSelector)) return null;
+    const startMsg = startEl.closest(".message");
+    const endMsg = endEl.closest(".message");
+    const msgEl = ancestorEl?.closest(".message") || startMsg || endMsg;
+    if (!msgEl || !list.contains(msgEl)) return null;
+    const text = normalizeQuoteText(selection.toString());
+    if (!text) return null;
+    const role = (startMsg?.classList.contains("assistant") || endMsg?.classList.contains("assistant") || msgEl.classList.contains("assistant"))
+      ? "assistant"
+      : "user";
+    return {
+      text,
+      role,
+      messageId: String(msgEl.dataset.message || ""),
+    };
+  }
+
+  function syncSelectionQuoteBar(immediate = false) {
+    const bar = $("#selectionQuoteBar");
+    if (!bar) return;
+    clearTimeout(selectionQuoteTimer);
+    const found = extractMessageSelectionQuote();
+    if (found) {
+      pendingSelectionQuote = found;
+      const snippet = $("#selectionQuoteSnippet");
+      if (snippet) snippet.textContent = formatSelectionSnippet(found.text);
+      bar.hidden = false;
+      return;
+    }
+    if (selectionBarInteracting) return;
+    if (immediate) {
+      pendingSelectionQuote = null;
+      bar.hidden = true;
+      return;
+    }
+    selectionQuoteTimer = setTimeout(() => {
+      selectionQuoteTimer = null;
+      if (selectionBarInteracting) return;
+      const recheck = extractMessageSelectionQuote();
+      if (recheck) {
+        pendingSelectionQuote = recheck;
+        const snippet = $("#selectionQuoteSnippet");
+        if (snippet) snippet.textContent = formatSelectionSnippet(recheck.text);
+        bar.hidden = false;
+      } else {
+        pendingSelectionQuote = null;
+        bar.hidden = true;
+      }
+    }, 160);
+  }
+
+  function commitPendingSelectionQuote() {
+    const chosen = extractMessageSelectionQuote() || pendingSelectionQuote;
+    selectionBarInteracting = false;
+    clearTimeout(selectionBarInteractTimer);
+    if (!chosen || !chosen.text) {
+      hideSelectionQuoteBar();
+      return;
+    }
+    setQuotedReply(chosen);
+    hideSelectionQuoteBar();
+    try { window.getSelection?.()?.removeAllRanges?.(); } catch {}
+    const input = $("#messageInput");
+    if (input) {
+      input.focus();
+      const len = input.value.length;
+      try { input.setSelectionRange(len, len); } catch {}
+    }
+  }
+
   function saveDraft() {
     clearTimeout(draftSaveTimer);
     try {
@@ -151,13 +355,36 @@
       if (text) localStorage.setItem(draftKey(), text);
       else localStorage.removeItem(draftKey());
       state.attachmentDrafts.set(draftKey(), new Map(state.attachments));
+      const qKey = quoteDraftKey();
+      if (state.quotedReply?.text) {
+        const snapshot = { ...state.quotedReply };
+        state.quoteDrafts.set(qKey, snapshot);
+        localStorage.setItem(qKey, JSON.stringify(snapshot));
+      } else {
+        state.quoteDrafts.delete(qKey);
+        localStorage.removeItem(qKey);
+      }
     } catch { /* Storage may be disabled or full; keep the visible draft. */ }
   }
 
   function restoreDraft() {
     try { $("#messageInput").value = localStorage.getItem(draftKey()) || ""; } catch { $("#messageInput").value = ""; }
     state.attachments = new Map(state.attachmentDrafts.get(draftKey()) || []);
+    const qKey = quoteDraftKey();
+    let restoredQuote = state.quoteDrafts.get(qKey) || null;
+    if (!restoredQuote) {
+      try {
+        const raw = localStorage.getItem(qKey);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed.text === "string" && parsed.text.trim()) restoredQuote = parsed;
+        }
+      } catch { restoredQuote = null; }
+    }
+    state.quotedReply = restoredQuote ? { ...restoredQuote } : null;
     $("#messageInput").style.height = "";
+    renderComposerQuote();
+    hideSelectionQuoteBar();
     renderAttachments();
   }
 
@@ -232,6 +459,7 @@
         return `<button type="button" class="sidebar-server-row" data-status="${escapeHtml(s.status || "unknown")}" title="${escapeHtml((s.name || label) + " · " + (s.ip || ""))}"><span class="sidebar-server-name"><i aria-hidden="true"></i>${escapeHtml(s.flag || "")} ${escapeHtml(label)}</span><small>${escapeHtml(latency)}</small></button>`;
       }).join("");
     }
+    syncHeaderQuickDock();
   }
   function syncServerClusterVisibility() {
     const visible = Boolean(state.workspaceFeatures && state.admin);
@@ -239,6 +467,7 @@
     const sidebarBox = $("#sidebarServerCluster");
     if (headerBtn) headerBtn.hidden = !visible;
     if (sidebarBox) sidebarBox.hidden = !visible;
+    syncHeaderQuickDock();
     if (!visible) {
       clearInterval(serverClusterPollTimer);
       serverClusterPollTimer = null;
@@ -250,7 +479,7 @@
         if (state.appVisible && !document.hidden && !$("#workspaceOverview")?.classList.contains("open")) {
           requestWorkspaceOverview();
         }
-      }, 30000);
+      }, 60000);
     }
   }
   function requestWorkspaceOverview() {
@@ -265,7 +494,7 @@
       $("#workspaceOverviewContent").textContent = "正在检测服务器状态…";
     }
     if (state.workspaceOperations && typeof window.WittFeatures?.request === "function") {
-      const endpoint = window.WittNative ? "chat/projects?view=service-status" : "chat/workspace-overview";
+      const endpoint = window.WittNative ? "chat/projects?view=service-status" : "chat/workspace-overview?scope=cluster";
       window.WittFeatures.request(endpoint)
         .then(payload => window.DropVault.onWorkspaceOverview(JSON.stringify(payload)))
         .catch(error => window.DropVault.onWorkspaceOverviewError(error.message || "检查失败，请重试"));
@@ -299,7 +528,7 @@
     clearInterval(workspaceOverviewTimer);
     workspaceOverviewTimer = setInterval(() => {
       if (state.appVisible && !document.hidden && $("#workspaceOverview").classList.contains("open")) requestWorkspaceOverview();
-    }, 15000);
+    }, 30000);
   }
 
   function closeWorkspaceOverview() {
@@ -407,6 +636,7 @@
         nightButton.setAttribute("aria-pressed", String(dark));
         nightButton.setAttribute("aria-label", dark ? "关闭夜间模式" : "开启夜间模式");
       }
+      syncHeaderQuickDock();
       if (state.nativeInitialized) bridge()?.contentReady?.(selected);
     };
     const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -1628,6 +1858,7 @@
       button.title = permitted ? `切换 ${names[provider]} 账号` : `${names[provider]} 暂无权限`;
       button.disabled = !state.authenticated || !permitted;
     });
+    syncHeaderQuickDock();
   }
 
   let dismissedQuotaAlertKey = "";
@@ -1643,7 +1874,11 @@
       const group = (state.model || "").includes("argon")
         ? groups.find(g => /argon/i.test(g.name) || g.buckets?.some(b => /argon/i.test(b.id)))
         : groups.find(g => g.family === (thirdParty ? "third-party" : "gemini")) || groups[0];
-      for (const bucket of group?.buckets || []) {
+      const rawBuckets = group?.buckets || [];
+      const activeBuckets = rawBuckets.some((b) => !b.disabled)
+        ? rawBuckets.filter((b) => !b.disabled)
+        : rawBuckets;
+      for (const bucket of activeBuckets) {
         const remaining = validCapacityPercent(bucket.remainingPercent);
         if (remaining !== null) {
           windows.push({
@@ -1662,12 +1897,13 @@
         if (used !== null) windows.push({ remaining: 100 - used, window: windowId, label });
       }
     }
-    const preferred = windows.find((w) => w.window === "5h")
-      || windows.find((w) => w.window === "weekly")
-      || windows[0]
-      || null;
-    const limiting = preferred;
-    const remaining = preferred?.remaining ?? null;
+    const limiting = windows.reduce((best, item) => {
+      if (!best) return item;
+      if (item.remaining < best.remaining) return item;
+      if (item.remaining === best.remaining && item.window === "5h" && best.window !== "5h") return item;
+      return best;
+    }, null);
+    const remaining = limiting?.remaining ?? null;
     const tone = remaining === null ? "unknown" : remaining <= 5 ? "danger" : remaining <= 20 ? "warning" : "normal";
     return { provider, providerLabel, windows, limiting, remaining, tone, pro };
   }
@@ -1687,6 +1923,7 @@
         button.style.removeProperty("--orb-quota-pct");
       }
     });
+    syncHeaderQuickDock();
 
     // 1.5 Explicit composer toolbar quota pill (always unmistakable right beside Send).
     const pill = $("#composerQuotaPill");
@@ -1744,14 +1981,31 @@
         const label = summary.remaining <= 0
           ? `${summary.providerLabel} 当前窗口额度已用尽`
           : `${summary.providerLabel} 额度仅剩 ${summary.remaining}%（${summary.limiting.label}）`;
-        const backupSeat = summary.provider === "gemini"
-          ? (state.codexAccounts || []).find((a) =>
-              a.id !== state.codexProfile && isAntigravityProfile(a.id) && a.authenticated &&
-              a.quotaSummary?.errorCode !== "region_ineligible")
-          : null;
+        const sameProviderCandidates = (state.codexAccounts || []).filter((a) =>
+          a.id !== state.codexProfile &&
+          profileProvider(a.id) === summary.provider &&
+          a.authenticated &&
+          a.quotaSummary?.errorCode !== "region_ineligible"
+        );
+        const backupSeats = sameProviderCandidates.slice().sort((a, b) => {
+          const aExhausted = (a.quotaSummary?.fiveHour === 0 || a.quotaSummary?.weekly === 0) ? 1 : 0;
+          const bExhausted = (b.quotaSummary?.fiveHour === 0 || b.quotaSummary?.weekly === 0) ? 1 : 0;
+          return aExhausted - bExhausted;
+        });
+        let backupSeat = backupSeats[0] || null;
+        if (!backupSeat && summary.provider === "gemini") {
+          const fallbackId = (state.allowedCodexProfiles || []).find((id) =>
+            id !== state.codexProfile && isAntigravityProfile(id)
+          );
+          if (fallbackId) {
+            backupSeat = { id: fallbackId, label: fallbackId === "antigravity2" ? "Gemini 2" : "Gemini 1" };
+          }
+        }
         const switchBtn = backupSeat
-          ? `<button type="button" class="composer-quota-switch" data-quota-switch="${escapeHtml(backupSeat.id)}">切到 ${escapeHtml(backupSeat.label || backupSeat.id)}</button>`
-          : "";
+          ? `<button type="button" class="composer-quota-switch" data-quota-switch="${escapeHtml(backupSeat.id)}">切到 ${escapeHtml(backupSeat.label || backupSeat.id)}</button>${backupSeats.length > 1 ? `<button type="button" class="composer-quota-action" data-quota-accounts>全部账号</button>` : ""}`
+          : (summary.provider === "gpt" && state.admin
+            ? `<button type="button" class="composer-quota-switch" data-quota-add-gpt>登录新账号</button>`
+            : "");
         alertWrap.innerHTML = `<div class="composer-quota-banner" data-tone="${summary.tone}" role="status">
           <span class="codex-quota-dot" aria-hidden="true"></span>
           <span class="composer-quota-banner-text">${escapeHtml(label)}</span>
@@ -1873,20 +2127,37 @@
 
   let initialConversationReady = false;
 
-  function dismissBoot() {
+  function dismissBoot(immediate = false) {
     const boot = $("#bootScreen");
     if (!boot || boot.classList.contains("leaving") || boot.dataset.dismissPending) return;
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const remaining = reduced || window.wittNativeLaunch ? 0 : Math.max(0,
-      2100 - (performance.now() - (window.wittBootStartedAt ?? 0)));
-    if (remaining > 0) {
+    const finalize = () => {
+      if (!boot.isConnected || boot.classList.contains("leaving")) return;
+      bridge()?.contentReady?.(document.documentElement.dataset.themeMode || "light");
+      boot.classList.add("leaving");
+      setTimeout(() => boot.remove(), 580);
+    };
+    if (!immediate && !reduced && !window.wittNativeLaunch && typeof window.__wittBootController?.requestDismiss === "function") {
       boot.dataset.dismissPending = "true";
-      setTimeout(() => { delete boot.dataset.dismissPending; dismissBoot(); }, remaining);
+      bridge()?.contentReady?.(document.documentElement.dataset.themeMode || "light");
+      window.__wittBootController.requestDismiss(() => {
+        delete boot.dataset.dismissPending;
+        finalize();
+      });
       return;
     }
-    bridge()?.contentReady?.(document.documentElement.dataset.themeMode || "light");
-    boot.classList.add("leaving");
-    setTimeout(() => boot.remove(), 520);
+    window.__wittBootController?.skip?.();
+    finalize();
+  }
+
+  const VALID_PROFILE_ID = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
+  function syncAllowedCodexProfiles(extraIds = []) {
+    const merged = new Set(Array.isArray(state.allowedCodexProfiles) ? state.allowedCodexProfiles : []);
+    for (const raw of extraIds || []) {
+      const id = String(raw || "");
+      if (VALID_PROFILE_ID.test(id)) merged.add(id);
+    }
+    state.allowedCodexProfiles = merged.size ? [...merged] : ["default"];
   }
 
   function applyPrincipalPolicy(principal = {}) {
@@ -1896,16 +2167,27 @@
     $("#createInviteButton").disabled = !state.canInvite;
     $("#latestInvite").hidden = !state.canInvite;
     const deviceHeading = $("#deviceAdmin header h3");
-    if (deviceHeading) deviceHeading.textContent = state.canInvite ? "授权新设备" : "已授权设备";
+    if (deviceHeading) deviceHeading.textContent = state.canInvite ? "邀请新成员（创建独立账号）" : "已授权设备";
+    const principalProfiles = Array.isArray(principal.codexProfiles)
+      ? principal.codexProfiles.map(String).filter((id) => VALID_PROFILE_ID.test(id))
+      : [];
+    const knownDynamic = [
+      ...(state.codexAccounts || []).map((a) => a.id),
+      ...(state.capabilitiesByProfile ? Object.keys(state.capabilitiesByProfile) : []),
+    ].filter((id) => VALID_PROFILE_ID.test(String(id || "")));
     const profiles = principal.admin
-      ? [...CODEX_PROFILE_IDS]
-      : Array.isArray(principal.codexProfiles) && principal.codexProfiles.length
-        ? principal.codexProfiles.filter((profile) => CODEX_PROFILE_IDS.includes(profile))
+      ? [...new Set([...CODEX_PROFILE_IDS, ...principalProfiles, ...knownDynamic])]
+      : principalProfiles.length
+        ? [...new Set(principalProfiles)]
         : ["default"];
     state.allowedCodexProfiles = profiles.length ? profiles : ["default"];
     if (!state.allowedCodexProfiles.includes(state.codexProfile)) {
-      state.codexProfile = state.allowedCodexProfiles[0];
-      localStorage.setItem("wit_codex_profile", state.codexProfile);
+      if (principal.admin && VALID_PROFILE_ID.test(String(state.codexProfile || ""))) {
+        state.allowedCodexProfiles.push(state.codexProfile);
+      } else {
+        state.codexProfile = state.allowedCodexProfiles[0];
+        localStorage.setItem("wit_codex_profile", state.codexProfile);
+      }
     }
     renderHeaderAccountSwitch();
     const xuanyuOnly = state.allowedCodexProfiles.length === 1 &&
@@ -1919,7 +2201,19 @@
 
   function selectAccountCapabilities() {
     if (!state.capabilitiesByProfile) return;
-    state.capabilities = state.capabilitiesByProfile[state.codexProfile] || {
+    const direct = state.capabilitiesByProfile[state.codexProfile];
+    if (direct && (direct.models?.length || profileProvider(state.codexProfile) !== "gpt")) {
+      state.capabilities = direct;
+      return;
+    }
+    if (profileProvider(state.codexProfile) === "gpt" && state.capabilitiesByProfile.default?.models?.length) {
+      state.capabilities = {
+        ...state.capabilitiesByProfile.default,
+        codexProfile: state.codexProfile,
+      };
+      return;
+    }
+    state.capabilities = direct || {
       codexProfile: state.codexProfile, models: [], skills: [], mcpServers: [], features: [],
       error: "这个账号的模型列表暂时不可用",
     };
@@ -2088,9 +2382,24 @@
       renderRateLimit(pro ? "Pro 本周额度" : "本周额度", weekly, pro),
     ]
       .filter(Boolean).join("");
+    const otherGptAccounts = (state.codexAccounts || []).filter((a) =>
+      a.id !== state.codexProfile && profileProvider(a.id) === "gpt" && a.authenticated
+    );
+    const fiveHourRem = rateLimitUsed(fiveHour) === null ? null : 100 - rateLimitUsed(fiveHour);
+    const weeklyRem = rateLimitUsed(weekly) === null ? null : 100 - rateLimitUsed(weekly);
+    const gptLowQuota = (fiveHourRem !== null && fiveHourRem <= 20) || (weeklyRem !== null && weeklyRem <= 20);
+    const switchRow = (gptLowQuota || otherGptAccounts.length > 0) ? `
+        <div class="quota-action-row quota-switch-row">
+          <div><b>${gptLowQuota ? "当前账号额度不足" : "切换 GPT 账号"}</b><small>${otherGptAccounts.length ? `可一键切换到其他已登录的 GPT 账号（共 ${otherGptAccounts.length + 1} 个）` : "登录备用 GPT 账号以便额度不足时随时切换"}</small></div>
+          <div class="quota-switch-buttons">
+            ${otherGptAccounts.map((acc) => `<button type="button" class="quota-switch-btn" data-quota-switch="${escapeHtml(acc.id)}">切到 ${escapeHtml(acc.label || acc.id)}</button>`).join("")}
+            ${state.admin ? `<button type="button" class="quota-switch-btn secondary" data-quota-add-gpt>+ 登录新账号</button>` : ""}
+          </div>
+        </div>` : "";
     const actionCard = `
       <section class="quota-actions quota-compact">
         ${rateLimitSummary ? `<div class="rate-limit-summaries">${rateLimitSummary}</div>` : ""}
+        ${switchRow}
         <div class="quota-action-row">
           <div><b>重置额度窗口</b><small>${resetCredits ? `可用 ${resetCredits} 次 · ${pro ? "重置本周额度" : "重置当前额度窗口"}` : "当前没有可用的重置次数"}</small></div>
           ${resetCredits ? `<button class="quota-reset glow-reset" data-reset-rate-limit><i></i><span>确认重置</span><em>✦</em></button>` : `<button class="quota-reset" disabled>无可用重置次数</button>`}
@@ -2164,6 +2473,121 @@
   }
 
   let adminDevices = [];
+  let myDevices = [];
+  let currentSyncCode = "";
+  let pairJoinPending = false;
+  let pairJoinTimeout = null;
+
+  function syncApiEndpoint(kind, deviceId = "") {
+    if (window.WittNative) {
+      if (kind === "pair-code") return "chat/projects?view=pair-code";
+      if (kind === "my-devices") return "chat/projects?view=my-devices";
+      if (kind === "my-device-disable") return `chat/projects?view=my-device-disable&deviceId=${encodeURIComponent(deviceId)}`;
+      if (kind === "my-device-note") return `chat/projects?view=my-device-note&deviceId=${encodeURIComponent(deviceId)}`;
+    }
+    if (kind === "pair-code") return "auth/pair-code";
+    if (kind === "my-devices") return "auth/my-devices";
+    if (kind === "my-device-disable") return `auth/my-devices/${encodeURIComponent(deviceId)}/disable`;
+    if (kind === "my-device-note") return `auth/my-devices/${encodeURIComponent(deviceId)}/note`;
+    return kind;
+  }
+
+  function updateSyncedDevicesSummary(count) {
+    const el = $("#syncedDevicesSummary");
+    if (!el) return;
+    const n = Number(count || 0);
+    el.textContent = n > 1 ? `已同步 ${n} 台设备 · 多端互通` : "Web 与手机互通 · 设备管理";
+  }
+
+  function renderMyDevices(devices = []) {
+    myDevices = Array.isArray(devices) ? devices : [];
+    updateSyncedDevicesSummary(myDevices.length);
+    const list = $("#myDeviceList");
+    if (!list) return;
+    list.innerHTML = myDevices.length ? myDevices.map((device) => `
+      <article class="device-row" data-my-device-id="${escapeHtml(device.id)}">
+        <span>${/web/i.test(device.label || "") ? "⌘" : "⌁"}</span>
+        <div class="device-info">
+          <strong>${escapeHtml(device.label || "未命名设备")}${device.isCurrent ? '<span class="device-badge">本机</span>' : ""}</strong>
+          <small>最近活跃：${formatDate(device.lastSeenAt || device.createdAt)}</small>
+          <small class="device-note" ${device.note ? "" : "hidden"}>${escapeHtml(device.note || "")}</small>
+        </div>
+        <div class="device-actions">
+          <button type="button" class="device-note-toggle" data-edit-my-device-note="${escapeHtml(device.id)}">${device.note ? "编辑备注" : "备注"}</button>
+          ${device.isCurrent ? "" : `<button type="button" data-disable-my-device="${escapeHtml(device.id)}">下线</button>`}
+        </div>
+        <form class="device-note-editor" data-my-device-note-form="${escapeHtml(device.id)}" hidden>
+          <label>设备备注（最多 200 字符）<textarea maxlength="200" rows="2" placeholder="例如：主力手机、办公室电脑" aria-label="设备备注">${escapeHtml(device.note || "")}</textarea></label>
+          <div class="device-note-form-actions"><small class="device-note-hint" role="status"></small><button type="button" data-cancel-my-device-note="${escapeHtml(device.id)}">取消</button><button type="submit">保存备注</button></div>
+        </form>
+      </article>`).join("") : `<small>暂无已同步设备。</small>`;
+  }
+
+  function renderPermanentSyncCode(pair) {
+    const box = $("#latestPairCode");
+    if (!box) return;
+    currentSyncCode = pair?.code || "";
+    if (!currentSyncCode) {
+      box.innerHTML = `<small>暂时无法读取固定同步码，请点击重试。</small>`;
+      return;
+    }
+    const used = Number(pair?.useCount || 0);
+    box.hidden = false;
+    box.innerHTML = `<small>长期有效 · 可重复用于多台设备登录${used > 0 ? `（已同步绑定 ${used} 次）` : ""}</small><div class="pair-code-value-row"><code class="pair-code-value">${escapeHtml(currentSyncCode)}</code><button type="button" class="pair-copy-btn" data-copy-pair-code="${escapeHtml(currentSyncCode)}">复制</button></div><small>妥善保管即可；如需作废旧码，可点击下方「重置同步码」。</small>`;
+  }
+
+  async function refreshPermanentSyncCode(rotate = false) {
+    if (!window.WittFeatures?.request) return null;
+    const box = $("#latestPairCode");
+    if (box && !currentSyncCode) box.innerHTML = `<small>正在读取固定同步码…</small>`;
+    try {
+      const data = rotate
+        ? await window.WittFeatures.request(syncApiEndpoint("pair-code"), "POST", { rotate: true })
+        : await window.WittFeatures.request(syncApiEndpoint("pair-code"), "GET");
+      renderPermanentSyncCode(data.pair || {});
+      return data.pair || null;
+    } catch (error) {
+      if (box) box.innerHTML = `<small>${escapeHtml(error.message || "暂时无法读取固定同步码")}</small>`;
+      return null;
+    }
+  }
+
+  async function refreshMyDevices() {
+    if (!window.WittFeatures?.request) return;
+    try {
+      const payload = await window.WittFeatures.request(syncApiEndpoint("my-devices"), "GET");
+      renderMyDevices(payload.devices || []);
+    } catch {
+      const list = $("#myDeviceList");
+      if (list) list.innerHTML = `<small>暂时无法读取同步设备列表。</small>`;
+    }
+  }
+
+  async function saveMyDeviceNote(form) {
+    const id = form.dataset.myDeviceNoteForm;
+    const input = form.querySelector("textarea");
+    const buttons = [...form.querySelectorAll("button")];
+    const hint = form.querySelector(".device-note-hint");
+    if (form.dataset.saving === "true") return;
+    form.dataset.saving = "true";
+    buttons.forEach((button) => { button.disabled = true; });
+    input.disabled = true;
+    hint.textContent = "正在保存…";
+    try {
+      const payload = await window.WittFeatures.request(syncApiEndpoint("my-device-note", id), "PATCH", { note: input.value });
+      const device = payload.device;
+      myDevices = myDevices.map((item) => item.id === id ? { ...item, ...device } : item);
+      renderMyDevices(myDevices);
+      toast(device.note ? "备注已保存" : "备注已清空");
+    } catch (error) {
+      hint.textContent = error.message || "保存失败，请重试";
+    } finally {
+      form.dataset.saving = "false";
+      buttons.forEach((button) => { button.disabled = false; });
+      input.disabled = false;
+    }
+  }
+
   function renderAdminDevices(devices = []) {
     adminDevices = devices.filter((device) => !device.hiddenFromList);
     $("#deviceList").innerHTML = adminDevices.length ? adminDevices.map((device) => `
@@ -2670,11 +3094,15 @@
   }
 
   function openAdminSettings() {
-    if (!state.admin) return;
+    if (!state.authenticated) return;
     closeDrawer();
     $("#adminSettingsSheet").classList.add("open");
     $("#adminSettingsSheet").setAttribute("aria-hidden", "false");
-    bridge()?.requestAdminDevices?.();
+    const adminSection = $("#deviceAdmin");
+    if (adminSection) adminSection.hidden = !state.admin;
+    refreshPermanentSyncCode(false);
+    refreshMyDevices();
+    if (state.admin) bridge()?.requestAdminDevices?.();
   }
 
   function closeAdminSettings() {
@@ -2701,25 +3129,34 @@
   const profileProvider = (id) => id === "claude" ? "claude" : isAntigravityProfile(id) ? "gemini" : "gpt";
   function renderCodexAccounts(accounts = []) {
     state.codexAccounts = accounts;
+    if (state.admin) {
+      syncAllowedCodexProfiles(accounts.map((a) => a.id));
+    }
     renderHeaderAccountSwitch();
+    renderQuotaSurfaces(currentQuotaSummary());
     const category = account => account.provider === "claude" ? "claude" : isAntigravityProfile(account.provider) ? "gemini" : "gpt";
     const groups = state.admin ? ["gpt","claude","gemini"] : ["gpt", ...(state.allowedCodexProfiles.some(id => isAntigravityProfile(id)) ? ["gemini"] : [])];
     if(!groups.includes(state.accountCategory)) state.accountCategory="gpt";
     const names={gpt:"GPT",claude:"Claude",gemini:"Gemini"};
     const icon = name => providerIcons[name === "gpt" ? "openai" : name];
     const gptAccounts = accounts.filter(account => category(account) === "gpt");
-    const loginProfile = gptAccounts.find(account => account.id !== "default" && account.authenticationRequired)
-      || gptAccounts.find(account => account.id !== "default" && !account.authenticated)
-      || gptAccounts.find(account => account.id === "xuanyu");
-    const gptLogin = state.admin ? `<button type="button" class="login" data-login-codex="${escapeHtml(loginProfile?.id || "xuanyu")}">登录</button>` : "";
+    const gptLogin = state.admin
+      ? `<button type="button" class="login" data-login-codex-new>+ 新登录</button>`
+      : "";
     const gptWarning = state.accountCategory === "gpt" && gptAccounts.some(account => account.readError)
-      ? '<p class="account-provider-empty" role="status">部分账号授权已失效或暂时不可用，可通过“登录”重新连接；其他账号可正常使用。</p>' : "";
+      ? '<p class="account-provider-empty" role="status">部分账号授权已失效或暂时不可用，可通过“重新登录”重新连接，或删除后登录新账号；其他账号可正常使用。</p>' : "";
     const cards = accounts.filter(account => category(account) === state.accountCategory &&
-      (state.accountCategory !== "gpt" || account.authenticated || account.id === "default")).map(account => {
+      (state.accountCategory !== "gpt" || account.authenticated || account.id === "default" || account.readError)).map(account => {
       const kind=category(account),signedIn=Boolean(account.authenticated);
+      const isActiveSeat = state.codexProfile === account.id;
       const detail=account.readError || (signedIn ? `${account.account?.email||"已登录"}${account.account?.planType ? ` · ${account.account.planType}` : ""}`
         : kind === "gemini" ? "通过官方 Antigravity CLI 登录" : kind === "claude" ? "通过官方 Claude Code 登录" : "尚未登录");
-      const canLogin=account.id!=="default" && kind!=="gpt" && (state.admin || (isAntigravityProfile(account.provider) && state.allowedCodexProfiles.includes(account.id)));
+      const canLogin = account.id !== "default" && (
+        kind === "gpt"
+          ? state.admin
+          : (state.admin || (isAntigravityProfile(account.provider) && state.allowedCodexProfiles.includes(account.id)))
+      );
+      const canDelete = kind === "gpt" && account.id !== "default" && (account.deletable !== false) && state.admin;
       const loginAttr=kind === "gpt" ? `data-login-codex="${escapeHtml(account.id)}"` : `data-login-provider="${escapeHtml(account.provider)}"`;
       const qs = account.quotaSummary;
       let quotaStrip = "";
@@ -2734,8 +3171,9 @@
           if (pills.length) quotaStrip = `<div class="account-quota-strip">${pills.join("")}</div>`;
         }
       }
-      const actions=`${canLogin ? `<button class="${signedIn ? "relogin":"login"}" ${loginAttr}>${signedIn ? (kind === "gpt" ? "重新登录" : kind === "gemini" ? "更换账号" : "管理登录") : "登录账号"}</button>` : ""}
-        ${signedIn ? `<button class="new-chat" data-new-codex-chat="${escapeHtml(account.id)}">使用此账号</button>` : ""}`;
+      const actions=`${signedIn ? `<button class="new-chat${isActiveSeat ? " active-seat" : ""}" data-new-codex-chat="${escapeHtml(account.id)}">${isActiveSeat ? "当前使用中" : "使用此账号"}</button>` : ""}
+        ${canLogin ? `<button class="${signedIn ? "relogin":"login"}" ${loginAttr}>${signedIn ? (kind === "gpt" ? "重新登录" : kind === "gemini" ? "更换账号" : "管理登录") : "登录账号"}</button>` : ""}
+        ${canDelete ? `<button type="button" class="danger" data-delete-codex="${escapeHtml(account.id)}">删除账号</button>` : ""}`;
       return `<article class="codex-account-card provider-account-card ${account.id === "default" ? "primary":"additional"}" data-account-provider="${kind}">
         <span class="codex-account-avatar provider-icon ${kind}">${icon(kind)}</span>
         <div class="codex-account-identity"><strong>${escapeHtml(account.label||account.id)}</strong><small>${escapeHtml(detail)}</small>${quotaStrip}</div>
@@ -2773,7 +3211,8 @@
   }
 
   function codexLoginAction(action, profileId = state.codexLoginProfile) {
-    const profile = CODEX_PROFILE_IDS.includes(profileId) ? profileId : "xuanyu";
+    const validId = typeof profileId === "string" && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(profileId);
+    const profile = validId ? profileId : "xuanyu";
     const modernMethods = {
       start: "startCodexLogin",
       status: "requestCodexLoginStatus",
@@ -2796,6 +3235,26 @@
     }
     currentBridge?.[modernMethods[action]]?.(profile);
     return true;
+  }
+
+  function startNewGptAccountLogin() {
+    if (!state.admin) {
+      toast("仅管理员可新增 GPT 账号");
+      return;
+    }
+    state.accountCategory = "gpt";
+    openCodexAccounts();
+    state.codexLoginProfile = "";
+    $("#codexLoginKicker").textContent = "新增 GPT 账号登录";
+    $("#codexDeviceCode").textContent = "";
+    $("#codexLoginHint").textContent = "正在创建新账号安全登录流程…";
+    setCodexLoginFlow(true);
+    if (typeof bridge()?.startNewCodexLogin === "function") {
+      bridge().startNewCodexLogin();
+    } else {
+      setCodexLoginFlow(false);
+      toast("当前客户端暂不支持新增账号，请刷新页面后重试");
+    }
   }
 
   function pollCodexLogin() {
@@ -2909,10 +3368,102 @@
     $("#settingsSheet").setAttribute("aria-hidden", "true");
   }
 
+  function syncHeaderQuickDock() {
+    document.querySelectorAll("[data-dock-provider]").forEach((tile) => {
+      const provider = tile.dataset.dockProvider;
+      const source = document.querySelector(`[data-header-provider="${provider}"]`);
+      if (!source) return;
+      const iconEl = tile.querySelector(".header-dock-provider-icon");
+      const sourceLogo = source.querySelector(".header-account-logo")?.innerHTML || "";
+      if (iconEl && sourceLogo && iconEl.innerHTML !== sourceLogo) {
+        iconEl.innerHTML = sourceLogo;
+      }
+      const active = source.dataset.active === "true";
+      tile.dataset.active = String(active);
+      tile.setAttribute("aria-pressed", String(active));
+      tile.disabled = Boolean(source.disabled);
+      const meta = tile.querySelector(".header-dock-provider-meta");
+      if (meta) {
+        if (source.disabled) {
+          meta.textContent = "无权限";
+        } else if (active && source.dataset.quotaKnown === "true") {
+          const pct = source.style.getPropertyValue("--orb-quota-pct").trim();
+          meta.textContent = pct ? `${pct}%` : "使用中";
+        } else if (active) {
+          meta.textContent = "使用中";
+        } else {
+          meta.textContent = "";
+        }
+      }
+    });
+
+    const browserBtn = $("#headerBrowserSwitch");
+    const browserRunning = browserBtn?.dataset.browserRunning === "true";
+    const browserStatusEl = $("#dockBrowserStatus");
+    const browserDotEl = $("#dockBrowserDot");
+    if (browserStatusEl) browserStatusEl.textContent = browserRunning ? "运行中" : "远程浏览器";
+    if (browserDotEl) browserDotEl.hidden = !browserRunning;
+
+    const serverBtn = $("#headerServerStatus");
+    const serverVisible = Boolean(serverBtn && !serverBtn.hidden);
+    const serverStatus = serverBtn?.dataset.status || "unknown";
+    const serverText = $("#headerServerStatusText")?.textContent?.trim() || "";
+    const dockServerBtn = $("#dockServerButton");
+    const dockServerStatusEl = $("#dockServerStatus");
+    if (dockServerBtn) {
+      dockServerBtn.hidden = !serverVisible;
+      dockServerBtn.dataset.status = serverStatus;
+    }
+    if (dockServerStatusEl) {
+      const suffix = serverStatus === "online" ? " 在线" : serverStatus === "degraded" ? " 降级" : serverStatus === "offline" ? " 离线" : "";
+      dockServerStatusEl.textContent = serverText
+        ? (/^\d+\/\d+$/.test(serverText) ? `${serverText}${suffix}` : serverText)
+        : "检测中…";
+    }
+
+    const dark = document.documentElement.dataset.theme === "dark";
+    const themeStatusEl = $("#dockThemeStatus");
+    const themePillEl = $("#dockThemePill");
+    if (themeStatusEl) themeStatusEl.textContent = dark ? "当前深色" : "当前浅色";
+    if (themePillEl) themePillEl.textContent = dark ? "切浅色" : "切深色";
+
+    const badge = $("#headerDockBadge");
+    if (badge) {
+      if (serverVisible && serverStatus === "offline") {
+        badge.hidden = false;
+        badge.dataset.tone = "offline";
+      } else if (serverVisible && serverStatus === "degraded") {
+        badge.hidden = false;
+        badge.dataset.tone = "degraded";
+      } else if (browserRunning) {
+        badge.hidden = false;
+        badge.dataset.tone = "running";
+      } else {
+        badge.hidden = true;
+        delete badge.dataset.tone;
+      }
+    }
+  }
+
+  function setHeaderQuickDock(open) {
+    const dock = $("#headerQuickDock");
+    const toggle = $("#headerDockToggle");
+    if (!dock) return;
+    const visible = Boolean(open);
+    if (visible) {
+      setChatMoreMenu(false);
+      syncHeaderQuickDock();
+    }
+    dock.classList.toggle("open", visible);
+    dock.setAttribute("aria-hidden", String(!visible));
+    toggle?.setAttribute("aria-expanded", String(visible));
+  }
+
   function setChatMoreMenu(open) {
     const menu = $("#chatMoreMenu");
     const visible = Boolean(open);
     if (visible) {
+      setHeaderQuickDock(false);
       $("#chatMoreTitle").textContent = state.active?.title || "当前对话";
     }
     menu.classList.toggle("open", visible);
@@ -2921,6 +3472,7 @@
   }
 
   function openDrawer() {
+    setHeaderQuickDock(false);
     $("#drawer").classList.add("open");
     $("#drawer").setAttribute("aria-hidden", "false");
     scheduleSummaryRefresh();
@@ -2996,8 +3548,8 @@
     const selected = item?.id === state.activeId ? state.model : current?.model;
     if (selected) {
       const source = modelSource({ id: selected });
-      return { id: source.id === "openai" ? "gpt" : source.id,
-        label: modelDisplayName(selected), source: source.label };
+      const label = composerModelDisplayName(selected) || modelDisplayName(selected);
+      return { id: source.id === "openai" ? "gpt" : source.id, label };
     }
     const rawModel = String(item?.model || "").toLowerCase();
     const model = rawModel.startsWith("gemini:") ? rawModel.slice(7) : rawModel;
@@ -3109,13 +3661,12 @@
       const task = conversationTask(item);
       const showStatus = ["running", "queued", "awaiting_confirmation", "waiting_confirmation", "failed"].includes(task.state);
       const badge = conversationModelBadge(item);
-      const badgeIcon = badge.id === "gemini" ? providerIcons.gemini : badge.id === "gpt" ? providerIcons.openai : badge.id === "claude" ? providerIcons.claude : "";
       const projLabel = projectNameForConversation(item);
       return `${heading}<article class="conversation-row ${item.id === state.activeId ? "active" : ""}" data-id="${item.id}" data-task-state="${escapeHtml(task.state)}" data-model-badge="${escapeHtml(badge.id)}">
         <button class="conversation-open" data-open="${item.id}" title="${escapeHtml(item.title)}">
           <span class="conversation-open-main">
             <span class="conversation-title-row">
-              <span class="conversation-model-badge model-${escapeHtml(badge.id)}" title="${escapeHtml(badge.source || badge.label)}" aria-label="${escapeHtml(`${badge.source || badge.label} · ${badge.label}`)}">${badgeIcon ? `<span class="conversation-model-icon" aria-hidden="true">${badgeIcon}</span>` : ""}${escapeHtml(badge.label)}</span>
+              <span class="conversation-model-badge model-${escapeHtml(badge.id)}" title="${escapeHtml(badge.label)}" aria-label="${escapeHtml(badge.label)}">${escapeHtml(badge.label)}</span>
               <strong>${escapeHtml(item.title)}</strong>
             </span>
             ${projLabel ? `<span class="conversation-project-pill">${escapeHtml(projLabel)}</span>` : ''}
@@ -3344,7 +3895,11 @@
       let label = "";
       if (transfer.status === "completed") label = `下载完成 · ${formatBytes(loaded || total)}`;
       else if (transfer.status === "failed") label = "下载失败 · 点击右侧重试";
-      else if (transfer.status === "external") label = "系统下载中 · 更新客户端可显示进度";
+      else if (transfer.status === "external") {
+        label = document.body.classList.contains("web-browser")
+          ? (total ? `已交给浏览器下载 · ${formatBytes(total)}（支持断点续传）` : "已交给浏览器下载 · 支持断点续传")
+          : "系统下载中 · 更新客户端可显示进度";
+      }
       else if (transfer.status === "starting") label = "正在准备下载…";
       else if (transfer.status === "saving") label = "文件已接收，正在保存…";
       else label = total ? `正在下载 ${percent}% · ${formatBytes(loaded)} / ${formatBytes(total)}`
@@ -3399,11 +3954,19 @@
       const chunks = []; let loaded = 0;
       if (response.body) {
         const reader = response.body.getReader();
+        let lastProgressAt = 0;
+        let lastPercent = -1;
         for (;;) {
           const result = await reader.read();
           if (result.done) break;
           chunks.push(result.value); loaded += result.value.byteLength;
-          progress("downloading", loaded, total);
+          const now = performance.now();
+          const percent = total ? Math.min(99, Math.floor(loaded * 100 / total)) : -1;
+          if (now - lastProgressAt >= 120 || (percent !== lastPercent && now - lastProgressAt >= 60)) {
+            lastProgressAt = now;
+            lastPercent = percent;
+            progress("downloading", loaded, total);
+          }
         }
       } else { const bytes = await response.arrayBuffer(); chunks.push(bytes); loaded = bytes.byteLength; }
       progress("saving", loaded, total);
@@ -3536,7 +4099,7 @@
   }
 
   function showActivation(message = "") {
-    dismissBoot();
+    dismissBoot(true);
     const gate = $("#authGate");
     if (state.openAccess) {
       $("#authGateTitle").textContent = "连接 Witt 开放版";
@@ -3593,7 +4156,8 @@
 
   function visibleActivities(message) {
     return (message.activity || []).filter((item) => !(
-      (item.type === "thinking" && ["正在阅读并理解消息", "正在理解并处理你的要求", "正在理解并处理你的请求"].includes(item.label)) ||
+      (item.type === "thinking" && ["正在阅读并理解消息", "正在理解并处理你的要求", "正在理解并处理你的请求", "正在连接模型…"].includes(item.label)) ||
+      (item.type === "queue" && item.label === "消息已送达服务器") ||
       (item.type === "done" && item.label === "处理完成")
     ));
   }
@@ -3637,12 +4201,45 @@
     }
     if (entry.kind === "file") {
       const changes = Array.isArray(details.changes) ? details.changes : [];
-      const kinds = { add: "新增", update: "修改", delete: "删除" };
+      const kinds = { add: "新增", create: "新增", update: "修改", delete: "删除", rename: "重命名" };
       return changes.length ? changes.map((change, index) => processDisclosure(
         `${kinds[change.kind] || "修改"} ${change.path || "文件"}`,
         processValueHtml("移动到", change.movePath, `${key}:${index}:move`) +
           processValueHtml("文件差异", change.diff || "没有可显示的差异内容", `${key}:${index}:diff`),
         `${key}:file:${index}`)).join("") : '<p class="process-meta">暂时没有可显示的文件差异。</p>';
+    }
+    if (entry.kind === "reasoning") {
+      const parts = [
+        ...(Array.isArray(details.summary) ? details.summary : []),
+        ...(Array.isArray(details.content) ? details.content : []),
+      ].filter(Boolean).join("\n\n");
+      return parts ? `<pre class="process-output">${escapeHtml(parts)}</pre>` : '<p class="process-meta">暂无可显示的思考摘要。</p>';
+    }
+    if (entry.kind === "plan") {
+      const steps = Array.isArray(entry.steps) ? entry.steps : [];
+      const stepLines = steps.map((step) => {
+        const icon = step.status === "completed" ? "✓" : step.status === "in_progress" ? "◉" : step.status === "failed" ? "✕" : "○";
+        return `${icon} ${step.step}`;
+      }).join("\n");
+      const text = [details.text || "", entry.explanation || "", stepLines].filter(Boolean).join("\n\n");
+      return text ? `<pre class="process-output">${escapeHtml(text)}</pre>` : '<p class="process-meta">暂无计划详情。</p>';
+    }
+    if (entry.kind === "tool" || entry.kind === "collab") {
+      const meta = [
+        details.server ? `服务 ${details.server}` : "",
+        details.role ? `角色 ${details.role}` : "",
+        details.model ? `模型 ${details.model}` : "",
+        Number.isInteger(details.durationMs) ? `${(details.durationMs / 1000).toFixed(2)} 秒` : "",
+      ].filter(Boolean).join(" · ");
+      const argsText = details.arguments && typeof details.arguments === "object"
+        ? (Object.keys(details.arguments).length ? JSON.stringify(details.arguments, null, 2) : "")
+        : (details.arguments ? String(details.arguments) : "");
+      return `${meta ? `<p class="process-meta">${escapeHtml(meta)}</p>` : ""}
+        ${processValueHtml("当前进度", details.progress, `${key}:progress`)}
+        ${processValueHtml("任务说明", details.prompt, `${key}:prompt`)}
+        ${processValueHtml("调用参数", argsText, `${key}:args`)}
+        ${processValueHtml("返回结果", details.output, `${key}:output`)}
+        ${processValueHtml("错误信息", details.error, `${key}:error`)}` || '<p class="process-meta">暂无详情。</p>';
     }
     return processValueHtml("详情", details, `${key}:details`);
   }
@@ -3681,6 +4278,15 @@
 
   function streamActionHtml(message, entry) {
     const label = entry.label || "正在处理";
+    if (!entry.hasDetails && entry.kind === "plan" && Array.isArray(entry.steps) && entry.steps.length) {
+      const key = processKey(message, `plan:${entry.id}`);
+      const lines = entry.steps.map((step) => {
+        const icon = step.status === "completed" ? "✓" : step.status === "in_progress" ? "◉" : step.status === "failed" ? "✕" : "○";
+        return `${icon} ${step.step}`;
+      }).join("\n");
+      const body = `${entry.explanation ? `<p class="process-meta">${escapeHtml(entry.explanation)}</p>` : ""}<pre class="process-output">${escapeHtml(lines)}</pre>`;
+      return processDisclosure(label, body, key, `stream-action plan ${escapeHtml(entry.status || "")}`);
+    }
     if (!entry.hasDetails) return `<p class="process-line ${escapeHtml(entry.kind || "tool")} ${escapeHtml(entry.status || "")}">${escapeHtml(label)}</p>`;
     const key = processKey(message, `action:${entry.id}`);
     const cached = state.inlineDetails.get(key);
@@ -3899,12 +4505,18 @@
     const files = entries
       .filter((entry) => entry.kind === "file")
       .reduce((total, entry) => total + Math.max(1, Number(entry.count) || 1), 0);
-    const tools = entries.filter((entry) => !["command", "file", "web"].includes(entry.kind)).length;
     const web = entries.filter((entry) => entry.kind === "web").length;
+    const collab = entries.filter((entry) => entry.kind === "collab").length;
+    const reasoning = entries.filter((entry) => entry.kind === "reasoning").length;
+    const plans = entries.filter((entry) => entry.kind === "plan").length;
+    const tools = entries.filter((entry) => !["command", "file", "web", "collab", "reasoning", "plan", "compact", "review"].includes(entry.kind)).length;
     const parts = [];
+    if (reasoning) parts.push(`思考 ${reasoning} 次`);
+    if (plans) parts.push("更新计划");
     if (commands) parts.push(`执行 ${commands} 条命令`);
     if (files) parts.push(`修改 ${files} 个文件`);
     if (web) parts.push(`查询 ${web} 次`);
+    if (collab) parts.push(`协同 ${collab} 次`);
     if (tools) parts.push(`调用 ${tools} 个工具`);
     return parts.join(" · ") || `处理 ${entries.length} 项操作`;
   }
@@ -4627,6 +5239,7 @@
     if (!id) return;
     if (state.transmitting) { toast("消息正在送达，完成后即可切换对话"); return; }
     const reopeningCurrent = state.active?.id === id;
+    hideSelectionQuoteBar();
     if (!reopeningCurrent) saveDraft();
     if (!reopeningCurrent) {
       closeArtifact();
@@ -4805,19 +5418,30 @@
   }
 
   function sendMessage(prefill, options = {}) {
-    const rawText = typeof prefill === "string" ? prefill.trim() : $("#messageInput").value.trim();
+    const isPrefill = typeof prefill === "string";
+    const inputText = isPrefill ? prefill.trim() : $("#messageInput").value.trim();
+    const activeQuote = !isPrefill && state.quotedReply?.text ? state.quotedReply : null;
     const files = [...state.attachments.values()];
-    if (!rawText && !files.length) return;
+    if (!inputText && !files.length) {
+      if (activeQuote) {
+        toast("请输入你要回复的内容");
+        $("#messageInput")?.focus();
+      }
+      return;
+    }
     if (state.transmitting) {
       toast("上一条消息正在送达，请稍候");
       return;
     }
+    const rawText = activeQuote ? composeQuotedMessageText(activeQuote.text, inputText) : inputText;
     const toolMode = String(options.toolMode || state.activeTool || "");
     const signature = JSON.stringify([state.activeId, rawText, toolMode, files.map((file) => file.id)]);
     if (state.sendRequest?.signature !== signature) state.sendRequest = { signature, id: crypto.randomUUID(), fileIds: files.map((file) => file.id), uploadedByFile: {} };
     saveDraft();
+    hideSelectionQuoteBar();
     state.transmitting = true;
-    state.lastSubmittedText = rawText;
+    state.lastSubmittedText = isPrefill ? "" : inputText;
+    state.lastSubmittedQuoteId = activeQuote ? activeQuote.id : "";
     state.optimisticMessage = {
       id: `local-${Date.now()}`,
       role: "user",
@@ -4865,10 +5489,13 @@
     $("#messageInput").value = "";
     $("#messageInput").style.height = "";
     state.attachments.clear();
+    state.quotedReply = null;
     state.pendingSend = null;
     state.optimisticMessage = null;
     state.activeTool = null;
     renderActiveTool();
+    renderComposerQuote();
+    hideSelectionQuoteBar();
     renderAttachments();
   }
 
@@ -4936,7 +5563,8 @@
         state.authenticated = true;
         state.admin = Boolean(payload.principal?.admin);
         applyPrincipalPolicy(payload.principal);
-        $("#adminSettingsButton").hidden = !state.admin;
+        $("#adminSettingsButton").hidden = false;
+        updateSyncedDevicesSummary(payload.syncedDeviceCount || 1);
         $("#workspaceOverviewButton").hidden = true;
       syncServerClusterVisibility();
         $("#codexAccountsButton").hidden = !state.admin && state.allowedCodexProfiles.length < 2;
@@ -4944,6 +5572,7 @@
         hydrateCachedUsage(state.codexProfile);
         updateQuotaStatus();
         bridge()?.requestCapabilities?.();
+      if (!state.codexAccounts.length) bridge()?.requestCodexAccounts?.();
         refreshUsage();
         hydrateConversationCache().finally(() => bridge()?.requestConversations?.());
         return;
@@ -4966,16 +5595,71 @@
       state.authenticated = true;
       state.admin = Boolean(payload.principal?.admin);
       applyPrincipalPolicy(payload.principal);
-      $("#adminSettingsButton").hidden = !state.admin;
+      $("#adminSettingsButton").hidden = false;
       $("#codexAccountsButton").hidden = !state.admin && state.allowedCodexProfiles.length < 2;
       $("#inviteCode").value = "";
       hideActivation();
       bridge()?.requestCapabilities?.();
+      if (!state.codexAccounts.length) bridge()?.requestCodexAccounts?.();
       setConnected(true, "设备已激活");
       toast(`已激活：${payload.principal?.label || "此设备"}`);
       state.cacheHydrated = false;
       state.cacheScope = "";
       hydrateConversationCache().finally(() => bridge()?.requestConversations?.());
+    },
+    onPairJoined(json) {
+      clearTimeout(pairJoinTimeout);
+      pairJoinPending = false;
+      const btn = $("#joinPairCodeButton");
+      if (btn) { btn.disabled = false; btn.textContent = "绑定并同步"; }
+      const payload = JSON.parse(json || "{}");
+      if ($("#joinPairCodeInput")) $("#joinPairCodeInput").value = "";
+      const hint = $("#joinPairCodeHint");
+      if (hint) { hint.textContent = ""; hint.dataset.error = "false"; }
+      if (payload.alreadySameAccount) {
+        toast("当前设备已属于该账号，无需重复绑定");
+        refreshMyDevices();
+        return;
+      }
+      const m = payload.merged;
+      const summary = m
+        ? `已同步至同一账号（合并 ${m.conversationsMerged || 0} 条对话、${m.filesCopied || 0} 个文件）`
+        : "已成功加入目标账号";
+      toast(summary);
+      closeAdminSettings();
+      bridge()?.unsubscribeConversationEvents?.();
+      state.activeId = null;
+      state.conversations = [];
+      state.cacheHydrated = false;
+      state.cacheScope = "";
+      bridge()?.requestAuthStatus?.();
+    },
+    onPairJoinError(message) {
+      clearTimeout(pairJoinTimeout);
+      pairJoinPending = false;
+      const btn = $("#joinPairCodeButton");
+      if (btn) { btn.disabled = false; btn.textContent = "绑定并同步"; }
+      const hint = $("#joinPairCodeHint");
+      if (hint) {
+        hint.textContent = message || "配对绑定失败，请核对配对码后重试";
+        hint.dataset.error = "true";
+      }
+      toast(message || "多端绑定失败");
+    },
+    onLoggedOut() {
+      closeAdminSettings();
+      bridge()?.unsubscribeConversationEvents?.();
+      state.authenticated = false;
+      state.activeId = null;
+      state.conversations = [];
+      state.cacheHydrated = false;
+      state.cacheScope = "";
+      showActivation("已退出登录。输入邀请码或同账号配对码（WITT-PAIR-...）重新登录。");
+      if ($("#activateInviteButton")) {
+        $("#activateInviteButton").disabled = false;
+        $("#activateInviteButton span").textContent = "激活 / 绑定设备";
+      }
+      toast("本机已退出登录");
     },
     onActivationError(message) {
       $("#authGateHint").textContent = message || "邀请码无效或该设备未获授权。";
@@ -4996,6 +5680,13 @@
       setConnected(true, "服务器在线");
       loadProjects();
       renderConversations();
+      if (state.activeId && state.active && state.active.id === state.activeId) {
+        const latestSummary = state.conversations.find((item) => item.id === state.activeId);
+        if (latestSummary && latestSummary.updatedAt && latestSummary.updatedAt !== state.active.updatedAt) {
+          if (typeof bridge()?.requestConversationDelta === "function") bridge().requestConversationDelta(state.activeId);
+          else bridge()?.requestConversation?.(state.activeId);
+        }
+      }
       if (wasSummaryRefresh) return;
       if (state.activeId && state.conversations.some((item) => item.id === state.activeId)) {
         if (!state.active || state.active.id !== state.activeId) {
@@ -5018,6 +5709,9 @@
     onCapabilities(json) {
       const payload = JSON.parse(json);
       state.capabilitiesByProfile = payload.capabilitiesByProfile || null;
+      if (state.capabilitiesByProfile) {
+        syncAllowedCodexProfiles(Object.keys(state.capabilitiesByProfile));
+      }
       state.capabilities = payload;
       selectAccountCapabilities();
       renderCapabilities();
@@ -5329,11 +6023,16 @@
         $("#messageInput").value = "";
         $("#messageInput").style.height = "";
       }
+      if (state.lastSubmittedQuoteId && state.quotedReply?.id === state.lastSubmittedQuoteId) {
+        state.quotedReply = null;
+      }
       state.lastSubmittedText = "";
+      state.lastSubmittedQuoteId = "";
       for (const id of state.sendRequest?.fileIds || []) state.attachments.delete(id);
       state.pendingSend = null;
       state.sendRequest = null;
       saveDraft();
+      renderComposerQuote();
       renderAttachments();
       renderMessages();
       bridge()?.requestConversations?.();
@@ -5462,6 +6161,7 @@
     onCodexLoginStarted(json) {
       const login = JSON.parse(json);
       state.codexLoginProfile = login.profile || state.codexLoginProfile;
+      if (login.label) $("#codexLoginKicker").textContent = `${login.label} 登录`;
       state.codexLoginUrl = login.verificationUrl || "";
       $("#codexDeviceCode").textContent = login.userCode || "";
       setCodexLoginFlow(true);
@@ -5478,8 +6178,10 @@
       if (result.status === "authenticated") {
         setCodexLoginFlow(false);
         state.codexLoginUrl = "";
+        if (state.codexLoginProfile) syncAllowedCodexProfiles([state.codexLoginProfile]);
         toast(`${codexAccountLabel(state.codexLoginProfile)}已连接`);
         bridge()?.requestCodexAccounts?.();
+        bridge()?.requestCapabilities?.();
         return;
       }
       $("#codexLoginHint").textContent =
@@ -5490,7 +6192,22 @@
       state.codexLoginUrl = "";
       state.codexLoginProfile = "";
       setCodexLoginFlow(false);
+      bridge()?.requestCodexAccounts?.();
       toast("已取消账号登录");
+    },
+    onCodexAccountDeleted(json) {
+      const payload = JSON.parse(json || "{}");
+      const deletedId = payload.deleted || "";
+      if (deletedId) {
+        state.codexAccounts = (state.codexAccounts || []).filter((a) => a.id !== deletedId);
+        state.allowedCodexProfiles = (state.allowedCodexProfiles || []).filter((id) => id !== deletedId);
+        if (state.codexProfile === deletedId) {
+          switchHarnessProfile("default");
+        }
+      }
+      toast("账号已删除");
+      bridge()?.requestCodexAccounts?.();
+      bridge()?.requestCapabilities?.();
     },
     onAdminError(message) {
       if (pendingHeaderProvider) { pendingHeaderProvider = null;clearTimeout(headerAccountsTimer);renderHeaderAccountSwitch();toast(message || "无法读取账号，请重试");return; }
@@ -5582,15 +6299,30 @@
 
   let pendingProviderConversation = null, pendingProviderConversationTimer = null;
 
+  function resolveTargetProfile(requestedProfile) {
+    const selectedProfile = requestedProfile || state.codexProfile || state.allowedCodexProfiles[0] || "default";
+    const allowed = state.allowedCodexProfiles.includes(selectedProfile) ||
+      (state.admin && (state.codexAccounts || []).some((a) => a.id === selectedProfile && a.authenticated));
+    if (allowed) {
+      syncAllowedCodexProfiles([selectedProfile]);
+      return selectedProfile;
+    }
+    return state.allowedCodexProfiles[0] || "default";
+  }
+
   function switchHarnessProfile(profileId) {
     if (state.transmitting) { toast("消息正在送达，请稍候再切换"); return; }
     saveDraft();
     saveAccountPreference();
-    const selectedProfile = profileId || state.codexProfile || state.allowedCodexProfiles[0] || "default";
     const previousProfile = state.codexProfile;
-    state.codexProfile = state.allowedCodexProfiles.includes(selectedProfile) ? selectedProfile : state.allowedCodexProfiles[0];
+    state.codexProfile = resolveTargetProfile(profileId);
+    const hadDirectCapabilities = Boolean(state.capabilitiesByProfile?.[state.codexProfile]?.models?.length);
     selectAccountCapabilities();
-    const models = state.capabilities?.models || Object.keys(modelNames).filter(id => !id.includes(":")).map(id => ({ id, defaultReasoningEffort: "medium" }));
+    const models = state.capabilities?.models?.length
+      ? state.capabilities.models
+      : (profileProvider(state.codexProfile) === "gpt"
+        ? Object.keys(modelNames).filter(id => !id.includes(":")).map(id => ({ id, defaultReasoningEffort: "medium" }))
+        : []);
     const preference = accountPreference(state.codexProfile);
     const chosen = models.find(m => m.id === preference?.model) || models.find(m => m.id === state.model) || models.find(m => m.isDefault) || models[0];
     if (!chosen) {
@@ -5598,6 +6330,9 @@
       selectAccountCapabilities();
       toast("该账号的模型列表暂时不可用，请稍后重试");
       return;
+    }
+    if (!hadDirectCapabilities && profileProvider(state.codexProfile) === "gpt") {
+      bridge()?.requestCapabilities?.();
     }
     refreshProviderCapabilities();
     state.model = chosen.id;
@@ -5608,61 +6343,41 @@
     state.draftReasoning = state.reasoning;
     state.usage = null;
     state.usageLoading = false;
+    dismissedQuotaAlertKey = "";
     persistModelPreference();
     localStorage.setItem("wit_codex_profile", state.codexProfile);
+    const targetLabel = codexAccountLabel(state.codexProfile);
 
-    // 判断当前会话是否已有消息记录
-    const hasMessages = state.active && Array.isArray(state.active.messages) && state.active.messages.length > 0;
-    if (!hasMessages) {
-      // 当前为空白会话（包括未创建会话的首页 Welcome 或 0 条消息的空会话）
-      if (state.activeId) {
-        pendingModelSettings.set(state.activeId, {
-          model: state.model,
-          reasoning: state.reasoning,
-          accessMode: state.accessMode,
-          codexProfile: state.codexProfile,
-          startedAt: Date.now()
-        });
-        const activeSummary = state.conversations.find((item) => item.id === state.activeId);
-        if (activeSummary) {
-          activeSummary.model = state.model;
-          activeSummary.reasoning = state.reasoning;
-          activeSummary.codexProfile = state.codexProfile;
-        }
-        bridge()?.updateConversationSettings?.(state.activeId, state.model, state.reasoning, state.accessMode, state.codexProfile);
+    // 无论当前会话是否已有消息，直接在当前对话切换账号（后端自动重置底层 thread 并在下一轮带入历史上下文接力）
+    if (state.activeId) {
+      pendingModelSettings.set(state.activeId, {
+        model: state.model,
+        reasoning: state.reasoning,
+        accessMode: state.accessMode,
+        codexProfile: state.codexProfile,
+        startedAt: Date.now()
+      });
+      if (state.active) {
+        state.active.model = state.model;
+        state.active.reasoning = state.reasoning;
+        state.active.accessMode = state.accessMode;
+        state.active.codexProfile = state.codexProfile;
       }
-      updateHeaderCapsule();
-      hydrateCachedUsage(state.codexProfile);
-  updateModelControls();
-      renderConversations();
-      renderMessages();
-      toast(`已切换至 ${profileProvider(state.codexProfile).toUpperCase()} (${modelDisplayName(state.model)})`);
-      return;
+      const activeSummary = state.conversations.find((item) => item.id === state.activeId);
+      if (activeSummary) {
+        activeSummary.model = state.model;
+        activeSummary.reasoning = state.reasoning;
+        activeSummary.codexProfile = state.codexProfile;
+      }
+      bridge()?.updateConversationSettings?.(state.activeId, state.model, state.reasoning, state.accessMode, state.codexProfile);
     }
-
-    // 若当前会话已有消息，优先复用已存在的空会话，或切换至待输入草稿态，绝不向后端产生空白对话
-    const emptySummary = state.conversations.find((item) => {
-      const activeObj = item.id === state.activeId ? state.active : null;
-      return activeObj ? activeObj.messages?.length === 0 : (!item.lastMessageSnippet && !item.messageCount);
-    });
-    if (emptySummary && emptySummary.id !== state.activeId) {
-      selectConversation(emptySummary.id);
-      emptySummary.model = state.model;
-      emptySummary.codexProfile = state.codexProfile;
-      renderConversations();
-    } else {
-      state.activeId = null;
-      state.active = null;
-      localStorage.removeItem("wit_active_conversation");
-      resetComposer();
-      restoreDraft();
-      renderMessages();
-      renderConversations();
-    }
-    updateHeaderCapsule();
     hydrateCachedUsage(state.codexProfile);
-  updateModelControls();
-    toast(`已切换至 ${profileProvider(state.codexProfile).toUpperCase()} (${modelDisplayName(state.model)})`);
+    updateHeaderCapsule();
+    updateModelControls();
+    renderConversations();
+    renderMessages();
+    const hasMessages = state.active && Array.isArray(state.active.messages) && state.active.messages.length > 0;
+    toast(`已切换至 ${targetLabel} (${composerModelDisplayName(state.model) || modelDisplayName(state.model)})${hasMessages ? "，可继续当前对话" : ""}`);
   }
 
   function beginNewConversation(codexProfile = null) {
@@ -5681,9 +6396,13 @@
     saveAccountPreference();
     const selectedProfile = codexProfile || state.codexProfile || state.allowedCodexProfiles[0] || "default";
     const previousProfile = state.codexProfile;
-    state.codexProfile = state.allowedCodexProfiles.includes(selectedProfile) ? selectedProfile : state.allowedCodexProfiles[0];
+    state.codexProfile = resolveTargetProfile(selectedProfile);
     selectAccountCapabilities();
-    const models=state.capabilities?.models||Object.keys(modelNames).filter(id=>!id.includes(":" )).map(id=>({id,defaultReasoningEffort:"medium"}));
+    const models = state.capabilities?.models?.length
+      ? state.capabilities.models
+      : (profileProvider(state.codexProfile) === "gpt"
+        ? Object.keys(modelNames).filter(id => !id.includes(":")).map(id => ({ id, defaultReasoningEffort: "medium" }))
+        : []);
     const preference=accountPreference(state.codexProfile);
     const chosen=models.find(m=>m.id===preference?.model)||models.find(m=>m.id===state.model)||models.find(m=>m.isDefault)||models[0];
     if(!chosen){
@@ -5700,6 +6419,7 @@
           }, 30000);
           providerCapabilitiesRequestedAt = Date.now();
           bridge()?.requestCapabilities?.();
+      if (!state.codexAccounts.length) bridge()?.requestCodexAccounts?.();
         }
         toast("正在刷新该账号的模型列表，完成后自动新建聊天");return;
       }
@@ -5762,6 +6482,34 @@
   });
   $("#chatMoreButton").addEventListener("click", () =>
     setChatMoreMenu(!$("#chatMoreMenu").classList.contains("open")));
+  $("#headerDockToggle")?.addEventListener("click", () =>
+    setHeaderQuickDock(!$("#headerQuickDock")?.classList.contains("open")));
+  document.querySelectorAll("[data-dock-provider]").forEach((button) => button.addEventListener("click", () => {
+    setHeaderQuickDock(false);
+    useHeaderProvider(button.dataset.dockProvider);
+  }));
+  $("#dockBrowserButton")?.addEventListener("click", () => {
+    setHeaderQuickDock(false);
+    $("#headerBrowserSwitch")?.click();
+  });
+  $("#dockServerButton")?.addEventListener("click", () => {
+    setHeaderQuickDock(false);
+    openWorkspaceOverview();
+  });
+  $("#dockThemeButton")?.addEventListener("click", () => {
+    $("#nightModeButton")?.click();
+  });
+  const headerBrowserOrb = $("#headerBrowserSwitch");
+  if (headerBrowserOrb && typeof MutationObserver === "function") {
+    new MutationObserver(() => syncHeaderQuickDock()).observe(headerBrowserOrb, {
+      attributes: true,
+      attributeFilter: ["data-browser-running"],
+    });
+  }
+  window.addEventListener("resize", () => {
+    if (window.innerWidth > 768) setHeaderQuickDock(false);
+  });
+  syncHeaderQuickDock();
   $("#moreGroupButton").addEventListener("click", () => {
     setChatMoreMenu(false);
     openProject(state.activeId);
@@ -6028,6 +6776,21 @@
       } else toast("登录入口已失效，请重新打开账号列表");
       return;
     }
+    if (event.target.closest("[data-login-codex-new]")) {
+      startNewGptAccountLogin();
+      return;
+    }
+    const delId = event.target.closest("[data-delete-codex]")?.dataset.deleteCodex;
+    if (delId) {
+      const label = codexAccountLabel(delId);
+      if (!window.confirm(`确定删除「${label}」吗？删除后将移除该账号在本机的登录凭据。`)) return;
+      if (typeof bridge()?.deleteCodexAccount === "function") {
+        bridge().deleteCodexAccount(delId);
+      } else {
+        toast("当前客户端暂不支持删除账号，请刷新页面后重试");
+      }
+      return;
+    }
     const login = event.target.closest("[data-login-codex]")?.dataset.loginCodex;
     if (login) {
       state.codexLoginProfile = login;
@@ -6059,6 +6822,108 @@
   });
   $("#cancelCodexLogin").addEventListener("click", () =>
     codexLoginAction("cancel"));
+  $("#createPairCodeButton")?.addEventListener("click", async () => {
+    const button = $("#createPairCodeButton");
+    if (!button || button.disabled) return;
+    button.disabled = true;
+    try {
+      if (!currentSyncCode) await refreshPermanentSyncCode(false);
+      if (!currentSyncCode) throw new Error("暂时无法读取固定同步码，请稍后重试");
+      await navigator.clipboard.writeText(currentSyncCode);
+      toast("固定同步码已复制");
+    } catch (error) {
+      toast(currentSyncCode ? "长按上方同步码即可复制" : (error.message || "读取同步码失败"));
+    } finally {
+      button.disabled = false;
+    }
+  });
+  $("#rotatePairCodeButton")?.addEventListener("click", async () => {
+    const button = $("#rotatePairCodeButton");
+    if (!button || button.disabled) return;
+    if (!window.confirm("确定重置固定同步码？重置后旧同步码会立刻失效，但已登录的手机和电脑不受影响。")) return;
+    button.disabled = true;
+    button.textContent = "正在重置…";
+    try {
+      const pair = await refreshPermanentSyncCode(true);
+      if (pair?.code) toast("已生成新的固定同步码，旧同步码已作废");
+    } finally {
+      button.disabled = false;
+      button.textContent = "重置同步码";
+    }
+  });
+  $("#latestPairCode")?.addEventListener("click", async (event) => {
+    const btn = event.target.closest("[data-copy-pair-code]");
+    if (!btn) return;
+    const code = btn.dataset.copyPairCode || "";
+    try {
+      await navigator.clipboard.writeText(code);
+      toast("配对码已复制");
+    } catch {
+      toast("长按配对码即可复制");
+    }
+  });
+  $("#joinPairCodeButton")?.addEventListener("click", () => {
+    if (pairJoinPending) return;
+    const code = ($("#joinPairCodeInput")?.value || "").trim();
+    const hint = $("#joinPairCodeHint");
+    if (!code) {
+      if (hint) { hint.textContent = "请先输入另一台设备生成的 WITT-PAIR-... 配对码"; hint.dataset.error = "true"; }
+      return;
+    }
+    const mergeData = $("#joinMergeDataCheckbox") ? $("#joinMergeDataCheckbox").checked : true;
+    pairJoinPending = true;
+    const btn = $("#joinPairCodeButton");
+    if (btn) { btn.disabled = true; btn.textContent = "正在同步…"; }
+    if (hint) { hint.textContent = mergeData ? "正在合并历史对话与附件并同步账号…" : "正在绑定账号…"; hint.dataset.error = "false"; }
+    clearTimeout(pairJoinTimeout);
+    if (window.WittNative) {
+      pairJoinTimeout = setTimeout(() => {
+        if (!pairJoinPending) return;
+        window.DropVault.onPairJoinError("当前旧版 App 暂不支持本机直接加入，请先升级最新版 APK，或在本机点击上方「生成同账号配对码」并在电脑 Web 端输入。");
+      }, 12000);
+    }
+    bridge()?.pairJoin?.(code, mergeData);
+  });
+  $("#joinPairCodeInput")?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") $("#joinPairCodeButton")?.click();
+  });
+  $("#logoutCurrentDeviceButton")?.addEventListener("click", () => {
+    if (!window.confirm("确定退出当前设备登录？退出后需要使用邀请码或配对码重新绑定，云端历史对话不会丢失。")) return;
+    bridge()?.logoutDevice?.();
+  });
+  $("#myDeviceList")?.addEventListener("click", async (event) => {
+    const edit = event.target.closest("[data-edit-my-device-note]");
+    const cancel = event.target.closest("[data-cancel-my-device-note]");
+    if (edit || cancel) {
+      const row = (edit || cancel).closest(".device-row");
+      const form = row.querySelector(".device-note-editor");
+      if (form.dataset.saving === "true") return;
+      const device = myDevices.find((item) => item.id === row.dataset.myDeviceId);
+      form.querySelector("textarea").value = device?.note || "";
+      form.querySelector(".device-note-hint").textContent = "";
+      form.hidden = Boolean(cancel);
+      if (edit) form.querySelector("textarea").focus();
+      return;
+    }
+    const disableId = event.target.closest("[data-disable-my-device]")?.dataset.disableMyDevice;
+    if (disableId) {
+      if (!window.confirm("确定让这台设备下线？下线后该设备将失去访问权限，你的云端对话不受影响。")) return;
+      try {
+        await window.WittFeatures.request(syncApiEndpoint("my-device-disable", disableId), "POST", {});
+        toast("该设备已下线");
+        refreshMyDevices();
+        if (state.admin) bridge()?.requestAdminDevices?.();
+      } catch (error) {
+        toast(error.message || "下线设备失败");
+      }
+    }
+  });
+  $("#myDeviceList")?.addEventListener("submit", (event) => {
+    const form = event.target.closest("[data-my-device-note-form]");
+    if (!form) return;
+    event.preventDefault();
+    saveMyDeviceNote(form);
+  });
   $("#createInviteButton").addEventListener("click", () => {
     if (!state.canInvite) { toast("此账号没有邀请用户的权限"); return; }
     const label = $("#inviteLabel").value.trim() || "新设备";
@@ -6093,6 +6958,17 @@
   $("#usageContent").addEventListener("click", (event) => {
     if (event.target.closest("[data-reset-rate-limit]")) {
       openQuotaResetConfirm();
+      return;
+    }
+    const switchBtn = event.target.closest("[data-quota-switch]");
+    if (switchBtn?.dataset.quotaSwitch) {
+      closeProfile();
+      switchHarnessProfile(switchBtn.dataset.quotaSwitch);
+      return;
+    }
+    if (event.target.closest("[data-quota-add-gpt]")) {
+      closeProfile();
+      startNewGptAccountLogin();
       return;
     }
     const day = event.target.closest("[data-usage-date]");
@@ -6644,8 +7520,16 @@
       const targetId = switchBtn.dataset.quotaSwitch;
       if (targetId) {
         switchHarnessProfile(targetId);
-        toast(`已切换到 ${switchBtn.textContent.replace(/^切到\s*/, "")}`);
       }
+      return;
+    }
+    if (event.target.closest("[data-quota-accounts]")) {
+      state.accountCategory = profileProvider(state.codexProfile);
+      openCodexAccounts();
+      return;
+    }
+    if (event.target.closest("[data-quota-add-gpt]")) {
+      startNewGptAccountLogin();
       return;
     }
     if (event.target.closest("[data-quota-open]")) {
@@ -6745,7 +7629,10 @@
       setToolsMenu(false);
       setQuickModelMenu(false);
     }
-    if (!event.target?.closest?.(".compact-nav")) setChatMoreMenu(false);
+    if (!event.target?.closest?.(".compact-nav")) {
+      setChatMoreMenu(false);
+      setHeaderQuickDock(false);
+    }
   });
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
@@ -6753,6 +7640,7 @@
       setToolsMenu(false);
       setQuickModelMenu(false);
       setChatMoreMenu(false);
+      setHeaderQuickDock(false);
     }
   });
   $("#closeSettings").addEventListener("click", closeSettings);
@@ -6857,13 +7745,66 @@
       const msg = (state.active?.messages || []).find((m) => m.id === id);
       if (!msg?.text) return;
       const input = $("#messageInput");
-      input.value = msg.text;
+      const parsedQuote = extractLeadingQuote(msg.text);
+      if (parsedQuote) {
+        setQuotedReply({ text: parsedQuote.quoteText, role: "assistant" });
+        input.value = parsedQuote.bodyText;
+      } else {
+        setQuotedReply(null);
+        input.value = msg.text;
+      }
       input.dispatchEvent(new Event("input"));
       input.focus();
       input.setSelectionRange(input.value.length, input.value.length);
       toast("已填入输入框，修改后发送即可");
       return;
     }
+  });
+
+  // Selection-to-quote listeners: float action bar above composer to avoid mobile OS selection callout collisions
+  document.addEventListener("selectionchange", () => syncSelectionQuoteBar(false));
+  $("#messageList")?.addEventListener("mouseup", () => setTimeout(() => syncSelectionQuoteBar(false), 12));
+  $("#messageList")?.addEventListener("touchend", () => setTimeout(() => syncSelectionQuoteBar(false), 45));
+  $("#messageList")?.addEventListener("keyup", () => syncSelectionQuoteBar(false));
+
+  const selectionQuoteBtn = $("#selectionQuoteButton");
+  if (selectionQuoteBtn) {
+    selectionQuoteBtn.addEventListener("pointerdown", markSelectionBarInteracting);
+    selectionQuoteBtn.addEventListener("touchstart", markSelectionBarInteracting, { passive: true });
+    selectionQuoteBtn.addEventListener("mousedown", (event) => {
+      markSelectionBarInteracting();
+      event.preventDefault();
+    });
+    selectionQuoteBtn.addEventListener("click", (event) => {
+      event.preventDefault();
+      commitPendingSelectionQuote();
+    });
+  }
+
+  const selectionQuoteDismissBtn = $("#selectionQuoteDismiss");
+  if (selectionQuoteDismissBtn) {
+    selectionQuoteDismissBtn.addEventListener("pointerdown", markSelectionBarInteracting);
+    selectionQuoteDismissBtn.addEventListener("touchstart", markSelectionBarInteracting, { passive: true });
+    selectionQuoteDismissBtn.addEventListener("mousedown", (event) => {
+      markSelectionBarInteracting();
+      event.preventDefault();
+    });
+    selectionQuoteDismissBtn.addEventListener("click", (event) => {
+      event.preventDefault();
+      selectionBarInteracting = false;
+      clearTimeout(selectionBarInteractTimer);
+      try { window.getSelection?.()?.removeAllRanges?.(); } catch {}
+      hideSelectionQuoteBar();
+    });
+  }
+
+  $("#composerQuoteClear")?.addEventListener("click", () => {
+    setQuotedReply(null);
+    $("#messageInput")?.focus();
+  });
+
+  $("#composerQuoteBody")?.addEventListener("click", () => {
+    $("#composerQuoteBody")?.classList.toggle("expanded");
   });
 
   // Global keyboard shortcut: Ctrl+Shift+C / Cmd+Shift+C copies latest assistant reply
@@ -7150,6 +8091,20 @@
 
   hydrateCachedUsage(state.codexProfile);
   updateModelControls();
+  let lastFocusSyncAt = 0;
+  function syncOnReturn() {
+    if (!state.authenticated || document.hidden) return;
+    const nowMs = Date.now();
+    if (nowMs - lastFocusSyncAt < 3000) return;
+    lastFocusSyncAt = nowMs;
+    bridge()?.requestConversations?.();
+    if (state.activeId && !state.supportsSse) requestActiveConversationSync();
+  }
   document.addEventListener("visibilitychange", () => setAppVisible(!document.hidden));
+  window.addEventListener("focus", syncOnReturn);
+  setInterval(() => {
+    if (!state.authenticated || !state.appVisible || document.hidden) return;
+    bridge()?.requestConversations?.();
+  }, 20000);
   // Native calls nativeReady with version and cache scope after the main frame is loaded.
 })();
