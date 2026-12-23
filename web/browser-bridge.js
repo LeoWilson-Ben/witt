@@ -7,6 +7,9 @@
   const API = "/vault-api/";
   const files = new Map();
   let events = null;
+  let snapshotTimer = 0;
+  let snapshotRead = null;
+  let listRequest = null;
 
   const callback = (name, ...args) => {
     const fn = window.DropVault?.[name];
@@ -29,7 +32,23 @@
     return value;
   };
 
+  // Bound startup reads only. Never retry writes or impose this timeout on transfers.
   async function request(path, options = {}) {
+    if (options.timeoutMs) {
+      const { timeoutMs, ...init } = options;
+      const control = new AbortController();
+      const cancel = () => control.abort();
+      init.signal?.addEventListener("abort", cancel, { once: true });
+      const timer = setTimeout(cancel, timeoutMs);
+      try { return await request(path, { ...init, signal: control.signal }); }
+      catch (error) {
+        if (control.signal.aborted) throw new Error("连接超时，请检查网络后刷新页面");
+        throw error;
+      } finally {
+        clearTimeout(timer);
+        init.signal?.removeEventListener("abort", cancel);
+      }
+    }
     const headers = new Headers(options.headers || {});
     if (options.json !== undefined) {
       headers.set("Content-Type", "application/json; charset=utf-8");
@@ -115,7 +134,7 @@
     checkForUpdates: () => {},
 
     requestAuthStatus() {
-      run("auth/status", {}, "onAuthStatus", "onAuthError", "无法连接服务器");
+      run("auth/status", { timeoutMs: 12000 }, "onAuthStatus", "onAuthError", "无法连接服务器");
     },
     activateInvite(inviteCode) {
       request("auth/activate", {
@@ -143,6 +162,7 @@
     },
     logoutDevice() {
       this.unsubscribeConversationEvents();
+      listRequest = null;
       request("auth/logout", {
         method: "POST",
         headers: { "X-Witt-Client": "browser" },
@@ -156,7 +176,19 @@
       });
     },
     requestConversations() {
-      run("chat/conversations", {}, "onConversations", "onChatError", "无法读取对话");
+      if (listRequest) {
+        listRequest.refresh = true;
+        return;
+      }
+      const current = listRequest = { refresh: false };
+      request("chat/conversations", { timeoutMs: 12000 })
+        .then(text => { if (current === listRequest) callback("onConversations", text); })
+        .catch(error => { if (current === listRequest) callback("onChatError", error.message || "无法读取对话"); })
+        .finally(() => {
+          if (current !== listRequest) return;
+          listRequest = null;
+          if (current.refresh) this.requestConversations();
+        });
     },
     searchConversations(query, project, attachments, requestId) {
       const params = new URLSearchParams({ q: query || "" });
@@ -175,7 +207,7 @@
       run("chat/capabilities", {}, "onCapabilities", "onCapabilitiesError", "无法读取服务能力");
     },
     requestConversation(id) {
-      if (validId(id)) run(`chat/conversations/${id}?view=latest`, {}, "onConversation", "onChatError", "无法读取对话");
+      if (validId(id)) run(`chat/conversations/${id}?view=latest`, { timeoutMs: 12000 }, "onConversation", "onChatError", "无法读取对话");
     },
     requestConversationDelta(id) {
       if (validId(id)) run(`chat/conversations/${id}/sync`, {}, "onConversationDelta", "onChatError", "同步失败");
@@ -188,25 +220,48 @@
     subscribeConversationEvents(id) {
       if (!validId(id)) return;
       this.unsubscribeConversationEvents();
+      if (typeof EventSource !== "function") { this.requestConversation(id); return; }
       events = new EventSource(`${API}chat/conversations/${id}/events?view=latest`);
       const source = events;
-      let receivedSnapshot = false, fallbackRequested = false;
+      let receivedSnapshot = false, fallbackRequested = false, fallbackText = "";
+      // A proxy may accept the stream but never flush the first event.
+      const fallback = async () => {
+        if (events !== source || receivedSnapshot || fallbackRequested) return;
+        fallbackRequested = true;
+        const read = snapshotRead = new AbortController();
+        try {
+          const text = await request(`chat/conversations/${id}?view=latest`, { timeoutMs: 10000, signal: read.signal });
+          if (events === source && !receivedSnapshot) {
+            fallbackText = text;
+            callback("onConversation", text);
+          }
+        } catch (error) {
+          if (events === source && !receivedSnapshot) callback("onChatError", error.message);
+        }
+      };
+      // Give fast streams a head start, then race a normal latest-turn read.
+      snapshotTimer = setTimeout(fallback, 120);
       events.addEventListener("snapshot", (event) => {
         if (events !== source) return;
+        clearTimeout(snapshotTimer);
         receivedSnapshot = true;
+        snapshotRead?.abort();
+        snapshotRead = null;
+        const previous = fallbackText;
+        fallbackText = "";
+        if (previous === event.data) return;
+        if (previous && parse(previous).conversation?.updatedAt > parse(event.data).conversation?.updatedAt) return;
         callback("onConversation", event.data);
       });
       events.addEventListener("delta", (event) => {
         if (events === source) callback("onConversationDelta", event.data);
       });
-      events.addEventListener("error", () => {
-        if (events === source && !receivedSnapshot && !fallbackRequested) {
-          fallbackRequested = true;
-          this.requestConversation(id);
-        }
-      });
+      events.addEventListener("error", fallback);
     },
     unsubscribeConversationEvents() {
+      clearTimeout(snapshotTimer);
+      snapshotRead?.abort();
+      snapshotRead = null;
       events?.close();
       events = null;
     },
@@ -252,10 +307,11 @@
     sendChatMessage(id, text, attachmentIdsJson, toolMode = "") {
       this.sendChatMessageWithRequestId(id, text, attachmentIdsJson, "", toolMode);
     },
-    sendChatMessageWithRequestId(id, text, attachmentIdsJson, clientRequestId, toolMode = "") {
+    sendChatMessageWithRequestId(id, text, attachmentIdsJson, clientRequestId, toolMode = "", fastMode = false) {
       request(`chat/conversations/${id}/messages`, { method: "POST", json: {
         text, attachmentIds: parse(attachmentIdsJson),
         ...(clientRequestId ? { clientRequestId } : {}),
+        ...(fastMode ? { fastMode: true } : {}),
         ...(toolMode ? { toolMode } : {}),
       } }).then((responseText) => {
         const data = parse(responseText);
@@ -279,7 +335,7 @@
         { method: "POST", json: { choiceId } }, "onApprovalResolved", "onApprovalError", "权限确认失败");
     },
     requestWorkspaceOverview() {
-      run("chat/workspace-overview", {}, "onWorkspaceOverview", "onWorkspaceOverviewError", "检查失败");
+      run("chat/workspace-overview?scope=cluster", {}, "onWorkspaceOverview", "onWorkspaceOverviewError", "检查失败");
     },
 
     requestAdminDevices() { run("admin/devices", {}, "onAdminDevices", "onAdminError", "无法读取设备"); },
@@ -460,8 +516,9 @@
       version: "3.0.0",
       cacheScope: bridge.getCacheScope(),
       workspaceFeatures: true,
-      supportsSse: true,
+      supportsSse: typeof EventSource === "function",
       browser: true,
+      fastMode: true,
       artifactDownloadProgress: true,
     });
   };

@@ -33,6 +33,7 @@ final class WittBridgeDispatcher {
                 case "requestAdminDevices": webBridge.requestAdminDevices(); break;
                 case "requestCodexAccounts": webBridge.requestCodexAccounts(); break;
                 case "startCodexLogin": webBridge.startCodexLogin(args.optString(0)); break;
+                case "startNewCodexLogin": webBridge.startNewCodexLogin(); break;
                 case "requestCodexLoginStatus": webBridge.requestCodexLoginStatus(args.optString(0)); break;
                 case "cancelCodexLogin": webBridge.cancelCodexLogin(args.optString(0)); break;
                 case "startXuanyuCodexLogin": webBridge.startXuanyuCodexLogin(); break;
@@ -89,6 +90,10 @@ final class WittBridgeDispatcher {
                 case "sendChatMessage":
                     webBridge.sendChatMessage(args.optString(0), args.optString(1),
                         args.optString(2, "[]"));
+                    break;
+                case "sendChatMessageFast":
+                    webBridge.sendChatMessageFast(args.optString(0), args.optString(1),
+                        args.optString(2, "[]"), args.optString(3), args.optString(4));
                     break;
                 case "interruptConversation": webBridge.interruptConversation(args.optString(0)); break;
                 case "archiveConversation": webBridge.archiveConversation(args.optString(0)); break;

@@ -17,18 +17,22 @@ function authorizationUrl(text){
 }
 class AntigravityAccountService extends ClaudeAccountService{
  constructor(options={}){super({...options,bin:options.bin||'/usr/local/bin/agy',root:options.root||'/home/ubuntu/.antigravity-witt'});this.profileId=options.id||'antigravity';this.profileLabel=options.label||'Antigravity CLI';this.routePrefix=options.routePrefix||'/antigravity';this.helper=options.helper||path.join(__dirname,'antigravity-pty.py');this.modelCache=new Map();this.modelChecks=new Map();
-  // Use the connected server account for every authenticated Witt member.
+  // LIFO of connected accounts; the newest one is used by everyone.
   this.sharedOwner=options.sharedOwner||null;
-  if(!this.sharedOwner)try{for(const owner of fs.readdirSync(this.root).sort()){
+  this.sharedOrder=[];
+  try{for(const owner of fs.readdirSync(this.root).sort()){
    if(!/^(?:legacy|[a-f0-9-]{36})$/.test(owner))continue;
-   try{if(JSON.parse(fs.readFileSync(path.join(this.root,owner,'home','witt-account.json'),'utf8')).authenticated===true){this.sharedOwner=owner;break;}}catch{}
+   try{const v=JSON.parse(fs.readFileSync(path.join(this.root,owner,'home','witt-account.json'),'utf8'));
+    if(v.authenticated===true)this.sharedOrder.push(owner);}catch{}
   }}catch{}
+  if(this.sharedOrder.includes(this.sharedOwner))this.sharedOrder=[this.sharedOwner,...this.sharedOrder.filter(o=>o!==this.sharedOwner)];
+  else this.sharedOwner=this.sharedOrder[0]||null;
  }
- owner(principal){if(!/^(?:legacy|[a-f0-9-]{36})$/.test(principal?.userId||''))throw Error('请先登录维特，再连接自己的 Gemini 账号');return principal.userId;}
+ owner(principal){if(!/^(?:legacy|[a-f0-9-]{36})$/.test(principal?.userId||''))throw Error('请先登录维特，再连接自己的 Gemini 账号');return this.resolveOwner(principal.userId);}
  env(owner){
-  if(!/^(?:legacy|[a-f0-9-]{36})$/.test(owner))throw Error('账号无效');
-  owner=this.sharedOwner||owner;
-  const home=path.join(this.root,owner,'home');fs.mkdirSync(home,{recursive:true,mode:0o700});fs.chmodSync(path.dirname(home),0o700);fs.chmodSync(home,0o700);
+  const effectiveOwner=this.resolveOwner(owner);
+  if(!/^(?:legacy|[a-f0-9-]{36})$/.test(effectiveOwner))throw Error('账号无效');
+  const home=path.join(this.root,effectiveOwner,'home');fs.mkdirSync(home,{recursive:true,mode:0o700});fs.chmodSync(path.dirname(home),0o700);fs.chmodSync(home,0o700);
   const env={HOME:home,PATH:'/home/ubuntu/.local/bin:/usr/local/bin:/usr/bin:/bin',LANG:'C.UTF-8',TERM:'xterm-256color',BROWSER:'/bin/false',SSH_CONNECTION:'127.0.0.1 12345 127.0.0.1 22',XDG_CONFIG_HOME:path.join(home,'.config'),XDG_DATA_HOME:path.join(home,'.local/share')};
   for(const n of ['HTTPS_PROXY','HTTP_PROXY','NO_PROXY'])if(process.env[n])env[n]=process.env[n];return env;
  }
@@ -40,11 +44,14 @@ class AntigravityAccountService extends ClaudeAccountService{
    if((await this.availableModels(owner,true)).length){
     v={authenticated:true,email:v.email||'',connectedAt:new Date().toISOString()};
     fs.writeFileSync(this.marker(owner),JSON.stringify(v),{mode:0o600});
+    this.rememberOwner(owner);
    }
   }
-  if(fresh&&v.authenticated&&Date.now()-(this.modelChecks.get(owner)?.at||0)>10000){await this.availableModels(owner,true);if(this.modelChecks.get(owner)?.signedOut){v.authenticated=false;fs.writeFileSync(this.marker(owner),JSON.stringify(v),{mode:0o600});}}
+  if(fresh&&v.authenticated&&Date.now()-(this.modelChecks.get(owner)?.at||0)>10000){await this.availableModels(owner,true);if(this.modelChecks.get(owner)?.signedOut){v.authenticated=false;fs.writeFileSync(this.marker(owner),JSON.stringify(v),{mode:0o600});this.forgetOwner(owner);}}
   return {authenticated:v.authenticated===true,email:typeof v.email==='string'?v.email.slice(0,254):'',planType:''};
  }catch{return {authenticated:false,email:'',planType:''};}}
+ forgetOwner(owner){this.sharedOrder=this.sharedOrder.filter(o=>o!==owner);if(this.sharedOwner===owner)this.sharedOwner=this.sharedOrder[0]||null;}
+ rememberOwner(owner){this.sharedOrder=[owner,...this.sharedOrder.filter(o=>o!==owner)];this.sharedOwner=owner;}
  async availableModels(owner, fresh=false){
   const cached=this.modelCache.get(owner);if(!fresh&&cached&&Date.now()-cached.at<60000)return cached.models;
   const models=await new Promise(resolve=>{let output='',errors='',done=false;const env=this.env(owner);const child=this.spawn(this.bin,['--log-file','/dev/null','models'],{cwd:env.HOME,env,stdio:['ignore','pipe','pipe']});
@@ -57,7 +64,7 @@ class AntigravityAccountService extends ClaudeAccountService{
  authenticated(owner,login,email=''){
   if(login.finished)return;
   fs.writeFileSync(this.marker(owner),JSON.stringify({authenticated:true,email,connectedAt:new Date().toISOString()}),{mode:0o600});
-  this.sharedOwner=owner;this.modelCache.clear();this.modelChecks.clear();
+  this.rememberOwner(owner);this.modelCache.clear();this.modelChecks.clear();
   login.finish('authenticated');login.child.kill();
  }
  async verifyLogin(owner,login){
@@ -119,7 +126,7 @@ class AntigravityAccountService extends ClaudeAccountService{
   }
   this.modelCache.clear();this.modelChecks.clear();
   this.quotaCache?.clear();this.quotaPending?.clear();
-  if(this.sharedOwner===owner||this.sharedOwner)this.sharedOwner=null;
+  this.forgetOwner(owner);
   return {status:'signedOut',authenticated:false,email:'',planType:''};
  }
  handle(req,res,url){

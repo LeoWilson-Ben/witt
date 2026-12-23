@@ -20,7 +20,7 @@
   </script>
   <title>Witt · 私人服务器助手</title>
   <link rel="icon" href="/vault/icon.svg">
-  <link rel="stylesheet" href="/vault/witt-base-20261008.min.css?v=20261125-1">
+  <link rel="stylesheet" href="/vault/witt-base-20261008.min.css?v=20261208-perf1">
   <style id="workspace-critical-style">
 /* Semantic workspace layer. Legacy terminal/artifact/theme styles stay intact. */
 :root { --ws-ink: #243839; --ws-muted: #718181; --ws-line: rgba(42,68,68,.12); --ws-surface: rgba(255,255,255,.94); --ws-accent: #227b70; --ws-radius: 16px; }
@@ -79,7 +79,7 @@
 @media (prefers-reduced-motion: reduce) { .task-status-strip, .workspace-overview, .history-load { animation: none; transition: none; } }
   </style>
   <link rel="stylesheet" href="/vault/witt-interface-20261008.min.css?v=20261127-boot1">
-  <link rel="stylesheet" href="/vault/witt-overlays.min.css?v=20261203-turnnav3">
+  <link rel="stylesheet" href="/vault/witt-overlays.min.css?v=20261208-perf1">
 </head>
 <body>
   <svg width="0" height="0" aria-hidden="true" style="position:absolute;width:0;height:0;overflow:hidden;pointer-events:none">
@@ -95,7 +95,7 @@
   </svg>
   <div class="app-atmosphere" aria-hidden="true"><i></i><i></i><i></i></div>
   <div class="boot-screen" id="bootScreen" aria-label="Witt 正在启动">
-    <video class="boot-intro-video" id="bootIntroVideo" src="/vault/boot-intro.mp4?v=20261127-30fps" muted playsinline autoplay preload="auto" aria-hidden="true"></video>
+    <video class="boot-intro-video" id="bootIntroVideo" data-src="/vault/boot-intro.mp4?v=20261127-30fps" muted playsinline autoplay preload="auto" aria-hidden="true"></video>
     <div class="boot-intro-vignette" aria-hidden="true"></div>
     <div class="boot-intro-flash" id="bootIntroFlash" aria-hidden="true"></div>
     <div class="boot-stage boot-silk-lockup" id="bootSilkLockup">
@@ -104,7 +104,7 @@
     </div>
     <button class="boot-skip-hint" id="bootSkipHint" type="button" aria-label="跳过开启动效">轻触跳过</button>
   </div>
-  <script src="/vault/boot-w.js?v=20261127-video-1"></script>
+  <script src="/vault/boot-w.js?v=20261127-video-1&longChat=20261212-1"></script>
   <script>window.wittBootStartedAt = performance.now(); window.WittNative?.postMessage('{"method":"launchSurfaceReady","args":[]}');</script>
   <section class="auth-gate" id="authGate" aria-hidden="true" aria-labelledby="authGateTitle">
     <div class="auth-gate-halo" aria-hidden="true"></div>
@@ -194,6 +194,11 @@
         <div class="header-dock-section">
           <div class="header-dock-label">快捷工具</div>
           <div class="header-dock-tools">
+            <button type="button" class="header-dock-tool" id="dockGpuPowerButton">
+              <span class="header-dock-tool-icon" aria-hidden="true" style="color:#10b981;font-size:17px;display:inline-flex;align-items:center;justify-content:center;">⚡</span>
+              <span class="header-dock-tool-copy"><strong id="dockGpuPowerTitle">启动 GPU 服务器</strong><small id="dockGpuPowerStatus">检测中…</small></span>
+              <i class="header-dock-tool-dot" id="dockGpuPowerDot" aria-hidden="true" hidden></i>
+            </button>
             <button type="button" class="header-dock-tool" id="dockBrowserButton">
               <span class="header-dock-tool-icon header-dock-chrome-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.1" fill="#4285F4"/><path fill="#EA4335" d="M12 2.5A9.5 9.5 0 0 1 20.66 8H12a4 4 0 0 0-3.46 2L5.1 4.05A9.48 9.48 0 0 1 12 2.5Z"/><path fill="#34A853" d="M5.1 4.05 9.2 11.15A4 4 0 0 0 12 16c.35 0 .69-.05 1.02-.14L9.56 21.18A9.5 9.5 0 0 1 5.1 4.05Z"/><path fill="#FBBC05" d="M20.66 8A9.5 9.5 0 0 1 9.56 21.18l3.46-5.32A4 4 0 0 0 12 8h8.66Z"/></svg></span>
               <span class="header-dock-tool-copy"><strong>服务器 Chrome</strong><small id="dockBrowserStatus">远程浏览器</small></span>
@@ -330,6 +335,9 @@
             </div>
           </div>
 
+          <button type="button" class="codex-fast-mode" id="codexFastMode" role="switch" aria-label="快速模式" title="快速模式" aria-checked="false" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13.5 2 5 14h6l-.5 8L19 10h-6l.5-8Z"/></svg>
+          </button>
           <button type="button" class="codex-quota-footer" id="quickModelQuotaBar" data-tone="unknown" aria-label="查看当前账号额度详情">
             <span class="codex-quota-dot" aria-hidden="true"></span>
             <span class="codex-quota-text" id="quickModelQuotaText">当前账号额度</span>
@@ -488,7 +496,7 @@
             <button class="feature-entry" id="featureProjects"><span>我的项目</span><small>说明、参考文件与常用指令</small></button>
             <button class="feature-entry" id="featureSchedules"><span>定时任务</span><small>自动巡检与计划执行</small></button>
             <button class="feature-entry" id="remoteAssistEntry"><span>远程 SSH 协作</span><small>FRP 隧道与密钥接收</small></button>
-            <button class="workspace-entry" id="workspaceOverviewButton" type="button" hidden><span>系统服务状态</span><small>本机运行监控</small><span>›</span></button>
+            <button class="workspace-entry" id="workspaceOverviewButton" type="button" hidden><span>服务器状态</span><small>查看各节点在线状态与延迟</small><span>›</span></button>
           </div>
         </section>
 
@@ -557,12 +565,12 @@
     <div class="sheet-panel profile-panel">
       <div class="sheet-handle"></div>
       <div class="sheet-head">
-        <div><span class="eyebrow">ACCOUNT USAGE</span><h2>额度</h2></div>
+        <div><h2>账号额度</h2><small class="quota-heading-note">剩余额度</small></div>
         <button type="button" class="quota-panel-refresh" id="refreshQuota" aria-label="刷新额度">刷新</button>
         <button class="icon-button" id="closeProfile" aria-label="关闭"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
       </div>
       <div id="usageContent">
-        <div class="usage-loading"><i></i><span>正在读取 Token 用量</span></div>
+        <div class="usage-loading"><i></i><span>正在读取额度…</span></div>
       </div>
     </div>
   </aside>
@@ -853,8 +861,8 @@
       <button class="workspace-refresh" id="refreshWorkspace">刷新状态</button>
     </section>
   </aside>
-  <script src="/vault/browser-bridge.js?v=20261125-settings-1"></script>
-  <script src="/vault/app-workspace-20260916-r3.js?v=3.2.5-gpt61&claude=20261007&accountModels=20261007&processLines=20261007&commandMotion=2&openAccess=20261007&singleLaunch=1&sidebar=20261008&upgrades=3&sendCompat=20261008-1&workspaceOverview=20261009-1&messageFiles=20261026-3&history=20261028-4&providers=20261028-2&simplify=20261102-1&actions=20261102-2&groupLabel=20261102&groupDialog=20261102-1&codeCopy=20261102-1&imageKeyboard=20261102-1&composerIme=20261103-1&accountRecovery=20261103-1&serviceStatus=20261103-1&headerCapsule=20261106-1&deviceNotes=20261114-1&headerSpacing=20261114-1&antigravityLogin=20261114-1&invitePermission=20261114-1&geminiCreate=20261114-1&accountOrb=20261114-three-orbs-1&accountQuota=20261114-1&quotaLayout=20261114-2&historyModelBadge=20261116-3&modelSource=20261116-2&mdFormat=20261118-4&codexPicker=20261126-1&antigravitySettings=20261125-1&bootSilk=20261127-video1&historyReady=20261126-1&enterSend=20261125-1&messageTop=20261125-1&userProjects=20261125-2&quotaDisplay=20261125-3&officialIcons=20261125-1&upgrades=20261125-5&streamRender=20261126-1&mobileHeaderDock=20261127-1&turnNav=20261203-2"></script>
+  <script src="/vault/browser-bridge.js?v=20261207-server1&longChat=20261212-1"></script>
+  <script src="/vault/app-workspace-20260916-r3.js?v=3.2.5-gpt61&claude=20261007&accountModels=20261007&processLines=20261007&commandMotion=2&openAccess=20261007&singleLaunch=1&sidebar=20261008&upgrades=3&sendCompat=20261008-1&workspaceOverview=20261009-1&messageFiles=20261026-3&history=20261028-4&providers=20261028-2&simplify=20261102-1&actions=20261102-2&groupLabel=20261102&groupDialog=20261102-1&codeCopy=20261102-1&imageKeyboard=20261102-1&composerIme=20261103-1&accountRecovery=20261103-1&serviceStatus=20261103-1&headerCapsule=20261106-1&deviceNotes=20261114-1&headerSpacing=20261114-1&antigravityLogin=20261114-1&invitePermission=20261114-1&geminiCreate=20261114-1&accountOrb=20261114-three-orbs-1&accountQuota=20261114-1&quotaLayout=20261114-2&historyModelBadge=20261116-3&modelSource=20261116-2&mdFormat=20261118-4&codexPicker=20261126-1&antigravitySettings=20261125-1&bootSilk=20261127-video1&historyReady=20261126-1&enterSend=20261125-1&messageTop=20261125-1&userProjects=20261125-2&quotaDisplay=20261207-1&restoreDevice=1&serverEntry=1&officialIcons=20261125-1&upgrades=20261125-5&streamRender=20261126-1&mobileHeaderDock=20261127-1&turnNav=20261203-2&askModal=20261206-1&imageGallery=1&inlineVideo=1&perf=20261208-1&longChat=20261212-1"></script>
   <script src="/vault/sidebar-layout.js?v=20261125-sidebar-1"></script>
   <script src="/vault/ui-upgrades.js?v=20261008-2&simplify=20261102-1&actions=20261102-2&groupDialog=20261102-1&keyboard=20261102-1&focusReturn=20261102-1&renameValidation=20261102-1&imeEscape=20261102-1&longPressCancel=20261102-1&taskFocus=20261102-1&taskPending=20261102-1&userProjects=20261125-1"></script>
   <script src="/vault/witt-features.js?v=20261008-1&simplify=20261102-1&userProjects=20261125-3"></script>
@@ -863,8 +871,8 @@
   <script src="/vault/xuanyu-build-panel.js?v=20261203-gha-1"></script>
   <script src="/vault/account-migration.js?v=20261126-1"></script>
   <script src="/vault/input-autocomplete.js?v=20261126-local-3"></script>
-  <script src="/vault/antigravity-bg.js?v=20261203-1"></script>
   <script src="/vault/quota-console.js?v=20261203-2"></script>
-  <script src="/vault/turn-navigator.js?v=20261203-3"></script>
+  <script src="/vault/turn-navigator.js?v=20261203-3&longChat=20261212-1"></script>
+  <script src="/vault/gpu-quick-dock.js?v=6"></script>
 </body>
 </html>

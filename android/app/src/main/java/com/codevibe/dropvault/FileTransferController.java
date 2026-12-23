@@ -250,6 +250,41 @@ final class FileTransferController {
         });
     }
 
+    void downloadApiUrl(Uri uri, String fallbackName, String mimeType) {
+        activity.runOnUiThread(() -> {
+            try {
+                String lastSeg = uri.getLastPathSegment();
+                String rawName = (fallbackName != null && !fallbackName.isEmpty())
+                    ? fallbackName
+                    : (lastSeg != null && !lastSeg.isEmpty() ? lastSeg : "Witt-file");
+                String safeName = sanitizeFilename(rawName, "Witt-file");
+                DownloadManager.Request request = new DownloadManager.Request(uri)
+                    .setTitle(safeName)
+                    .setDescription("正在下载 Witt 文件")
+                    .setNotificationVisibility(
+                        DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                    .setAllowedOverMetered(true)
+                    .setAllowedOverRoaming(false)
+                    .setDestinationInExternalPublicDir(
+                        Environment.DIRECTORY_DOWNLOADS, "Witt/" + safeName);
+                String token = authStore.apiToken();
+                if (!token.isEmpty()) {
+                    request.addRequestHeader("Authorization", "Bearer " + token);
+                }
+                if (mimeType != null && !mimeType.isEmpty()) {
+                    request.setMimeType(mimeType);
+                }
+                DownloadManager manager =
+                    (DownloadManager) activity.getSystemService(Context.DOWNLOAD_SERVICE);
+                long downloadId = manager.enqueue(request);
+                artifactDownloads.put(downloadId, safeName);
+                Toast.makeText(activity, "已开始下载 " + safeName, Toast.LENGTH_SHORT).show();
+            } catch (Exception error) {
+                Toast.makeText(activity, "无法下载文件", Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
     String consumeCompletedDownload(long downloadId) {
         return artifactDownloads.remove(downloadId);
     }

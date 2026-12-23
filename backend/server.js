@@ -137,7 +137,9 @@ const isProviderAuthorized = (ticket) => {
   return authService.read().devices.some((device) => device.id === ticket.deviceId &&
     device.userId === ticket.owner && device.admin && !device.disabled);
 };
+const SHARED_ACCOUNT_OWNER = "5c29bb2e-5000-4edf-a900-94c6b5772276";
 const claudeAccountService = new ClaudeAccountService({
+  sharedOwner: SHARED_ACCOUNT_OWNER,
   sendJson,
   readJsonBody,
   isAuthorized: isProviderAuthorized,
@@ -147,6 +149,7 @@ const antigravityAccountService = new AntigravityAccountService({
   label: "Gemini 1",
   routePrefix: "/antigravity",
   root: "/home/ubuntu/.antigravity-witt",
+  sharedOwner: SHARED_ACCOUNT_OWNER,
   sendJson,
   readJsonBody,
   isAuthorized: isProviderAuthorized,
@@ -156,6 +159,7 @@ const antigravity2AccountService = new AntigravityAccountService({
   label: "Gemini 2",
   routePrefix: "/antigravity2",
   root: "/home/ubuntu/.antigravity-witt-2",
+  sharedOwner: SHARED_ACCOUNT_OWNER,
   sendJson,
   readJsonBody,
   isAuthorized: isProviderAuthorized,

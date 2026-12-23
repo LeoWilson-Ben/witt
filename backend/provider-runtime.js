@@ -69,7 +69,15 @@ class CliAgentClient extends EventEmitter{
     if(!run.stdinOpen||!run.child?.stdin?.writable)throw Error('no active turn');
     const content=this.inputText(args.input);
     if(!content)return {};
-    run.expectedResults+=1;
+    if(run.awaitingAskQuestion){
+     run.awaitingAskQuestion=false;
+     for(const [reqId,entry] of [...this.pendingRequests.entries()]){
+      if(entry?.run===run)this.pendingRequests.delete(reqId);
+     }
+     run.expectedResults=Math.max(run.expectedResults,run.completedResults)+1;
+    }else{
+     run.expectedResults+=1;
+    }
     run.child.stdin.write(JSON.stringify({event:'user',message:{content}})+'\n');
     return {};
    }

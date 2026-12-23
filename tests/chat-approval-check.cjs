@@ -258,5 +258,74 @@ assert.deepEqual(responses.at(-1), {
   result: { action: "accept", content: null, _meta: null },
 });
 
+// Verify steering clears pending user_input approval so conversation never stalls.
+service.active.ownerDeviceId = "dev-1";
+service.active.turnId = "turn-1";
+service.active.turnStarted = true;
+service.active.pendingSteers = [];
+let steeredPayloads = [];
+service.sendSteer = (_msgId, inputs) => { steeredPayloads.push(inputs); };
+service.handleServerRequest(conversationId, messageId, {
+  id: 48,
+  method: "item/tool/requestUserInput",
+  params: {
+    questions: [{
+      id: "q-1",
+      header: "",
+      question: "想先试玩哪一项？（可多选）",
+      isMultiSelect: true,
+      options: [{ label: "选项A" }, { label: "选项B" }],
+    }],
+  },
+});
+conversation = service.readConversation(conversationId);
+approval = conversation.messages[1].stream.findLast(
+  (entry) => entry.kind === "approval" && entry.status === "pending");
+assert.equal(approval.approvalType, "user_input");
+service.createMessage({ body: { text: "先直接说你的建议" } }, {}, conversationId, "dev-1");
+assert.equal(lastResponse.status, 202);
+assert.equal(steeredPayloads.length, 1);
+assert.equal(service.active.pendingApprovals.size, 0);
+conversation = service.readConversation(conversationId);
+const clearedApproval = conversation.messages[1].stream.find(
+  (entry) => entry.kind === "approval" && entry.approvalId === approval.approvalId);
+assert.equal(clearedApproval.status, "accepted");
+assert.equal(clearedApproval.resolutionLabel, "已改用文字回复");
+
+// Verify Antigravity CliAgentClient clears awaitingAskQuestion on turn/steer.
+const { CliAgentClient } = require("../backend/provider-runtime");
+const client = new CliAgentClient({ home: () => root }, { id: "antigravity", provider: "antigravity" });
+const written = [];
+const fakeRun = {
+  id: "run-1",
+  threadId: "thread-ask",
+  stopped: false,
+  settled: false,
+  stdinOpen: true,
+  awaitingAskQuestion: true,
+  expectedResults: 1,
+  completedResults: 1,
+  child: { stdin: { writable: true, write: (chunk) => written.push(chunk) } },
+};
+client.runs.set(fakeRun.id, fakeRun);
+client.pendingRequests.set("agy-ask-1", { run: fakeRun, questions: [] });
+client.request("turn/steer", { threadId: "thread-ask", input: [{ type: "text", text: "改用文字回复" }] });
+assert.equal(fakeRun.awaitingAskQuestion, false);
+assert.equal(client.pendingRequests.size, 0);
+assert.equal(fakeRun.expectedResults, 2);
+assert.equal(written.length, 1);
+assert.match(written[0], /改用文字回复/);
+
+// Verify approval modal uses div[role=group] (not <fieldset>), explicit scroll bounds, and inline entry chip.
+const workspaceJs = fs.readFileSync(path.join(__dirname, "../web/app-workspace-20260916-r3.js"), "utf8");
+assert.ok(!workspaceJs.includes('<fieldset class="approval-question"'), "approval modal must not use <fieldset>");
+assert.ok(workspaceJs.includes('data-single="${isSingle ? "1" : "0"}"'), "approval carousel must mark single-question mode");
+assert.ok(workspaceJs.includes("data-approval-open-inline"), "pending approval must provide an inline clickable entry chip");
+assert.ok(workspaceJs.includes('querySelector("header [data-approval-page]")'), "updateApprovalPageState must not match form[data-approval-page] itself");
+const featuresCss = fs.readFileSync(path.join(__dirname, "../web/witt-features.css"), "utf8");
+assert.match(featuresCss, /\.approval-dock \.approval-structured-form\{[\s\S]*display:flex !important;[\s\S]*flex-direction:column !important;/);
+assert.match(featuresCss, /\.approval-dock \.approval-carousel\{[\s\S]*max-height:min\(/, "approval carousel must define explicit max-height");
+assert.match(featuresCss, /\.approval-dock \.approval-submit\[hidden\]\{display:none !important\}/, "hidden submit/next buttons must stay hidden");
+
 fs.rmSync(root, { recursive: true, force: true });
 console.log("chat approval checks passed");

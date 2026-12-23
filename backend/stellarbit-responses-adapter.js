@@ -42,7 +42,27 @@ function textFromContent(content) {
   }).filter(Boolean).join("\n");
 }
 
-function translateInput(input, instructions) {
+function contentForMessage(content, allowImages = false) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  if (allowImages && content.some((part) => part?.type === "input_image" && (part.image_url || part.url))) {
+    const parts = [];
+    for (const part of content) {
+      if (typeof part === "string" && part) {
+        parts.push({ type: "text", text: part });
+      } else if (["input_text", "output_text", "text"].includes(part?.type) && part.text) {
+        parts.push({ type: "text", text: String(part.text) });
+      } else if (part?.type === "input_image") {
+        const rawUrl = typeof part.image_url === "string" ? part.image_url : (part.image_url?.url || part.url || "");
+        if (rawUrl) parts.push({ type: "image_url", image_url: { url: String(rawUrl) } });
+      }
+    }
+    return parts.length ? parts : "";
+  }
+  return textFromContent(content);
+}
+
+function translateInput(input, instructions, allowImages = false) {
   const messages = [];
   if (instructions) messages.push({ role: "system", content: String(instructions) });
   const pendingToolCalls = [];
@@ -57,7 +77,7 @@ function translateInput(input, instructions) {
         ? item.role : "user";
       messages.push({
         role: role === "developer" ? "system" : role,
-        content: textFromContent(item.content),
+        content: contentForMessage(item.content, allowImages),
       });
     } else if (item?.type === "function_call") {
       pendingToolCalls.push({
@@ -71,10 +91,14 @@ function translateInput(input, instructions) {
       });
     } else if (item?.type === "function_call_output") {
       flushToolCalls();
+      let outStr = typeof item.output === "string" ? item.output : JSON.stringify(item.output ?? "");
+      if (outStr.length > 60000) {
+        outStr = outStr.slice(0, 40000) + `\n... [输出过长，已截断 ${outStr.length - 50000} 字符以防超出上下文] ...\n` + outStr.slice(-10000);
+      }
       messages.push({
         role: "tool",
         tool_call_id: String(item.call_id || item.id || ""),
-        content: typeof item.output === "string" ? item.output : JSON.stringify(item.output ?? ""),
+        content: outStr,
       });
     }
   }
@@ -129,11 +153,19 @@ function writeEvent(res, type, payload) {
 
 async function relayStellarbit(body, res, apiKey) {
   const tools = translateTools(body.tools);
+  const isAutodl = String(body.model || "").startsWith("autodl:");
+  const rawEffort = String(body.reasoning?.effort || "").toLowerCase();
+  const mappedEffort = rawEffort === "none" ? "none"
+    : rawEffort === "low" ? "low"
+    : rawEffort === "medium" ? "high"
+    : rawEffort === "high" ? "high"
+    : ["xhigh", "max", "ultra"].includes(rawEffort) ? "xhigh" : "";
   const upstreamBody = {
-    model: String(body.model || "").replace(/^stellarbit:/, ""),
-    messages: translateInput(body.input, body.instructions),
+    model: String(body.model || "").replace(/^(?:stellarbit|autodl):/, ""),
+    messages: translateInput(body.input, body.instructions, isAutodl),
     stream: true,
     stream_options: { include_usage: true },
+    ...(isAutodl && mappedEffort ? { reasoning_effort: mappedEffort } : {}),
     ...(tools.length ? {
       tools,
       tool_choice: translateToolChoice(body.tool_choice),
@@ -151,9 +183,14 @@ async function relayStellarbit(body, res, apiKey) {
     body: JSON.stringify(upstreamBody),
   });
   if (!upstream.ok) {
-    await upstream.arrayBuffer();
+    let detail = "";
+    try {
+      const txt = Buffer.from(await upstream.arrayBuffer()).toString("utf8");
+      const parsed = JSON.parse(txt);
+      detail = parsed?.error?.message || txt.slice(0, 200);
+    } catch {}
     sendJson(res, upstream.status, {
-      error: { message: `Stellarbit 请求失败 (${upstream.status})` },
+      error: { message: `${isAutodl ? "AutoDL Qwen4" : "Stellarbit"} 请求失败 (${upstream.status})${detail ? `: ${detail}` : ""}` },
     });
     return;
   }
@@ -173,6 +210,7 @@ async function relayStellarbit(body, res, apiKey) {
   let buffer = "";
   let messageItem = null;
   let messageText = "";
+  let reasoningText = "";
   let usage = null;
   const toolItems = new Map();
   const ensureMessage = () => {
@@ -225,6 +263,9 @@ async function relayStellarbit(body, res, apiKey) {
       try { event = JSON.parse(data); } catch { continue; }
       if (event.usage) usage = event.usage;
       const delta = event.choices?.[0]?.delta || {};
+      if (typeof delta.reasoning_content === "string" && delta.reasoning_content) {
+        reasoningText += delta.reasoning_content;
+      }
       if (typeof delta.content === "string" && delta.content) {
         ensureMessage();
         messageText += delta.content;
@@ -250,6 +291,14 @@ async function relayStellarbit(body, res, apiKey) {
   }
 
   const output = [];
+  if (!messageItem && toolItems.size === 0 && reasoningText.trim()) {
+    ensureMessage();
+    messageText = reasoningText.trim();
+    writeEvent(res, "response.output_text.delta", {
+      item_id: messageItem.id, output_index: 0, content_index: 0,
+      delta: messageText, logprobs: [], sequence_number: sequence++,
+    });
+  }
   if (messageItem) {
     messageItem.status = "completed";
     messageItem.content = [{ type: "output_text", text: messageText, annotations: [], logprobs: [] }];

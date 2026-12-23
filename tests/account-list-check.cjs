@@ -67,7 +67,13 @@
   const loaded=loadCodexProfiles(root,{},path.join(root,'accounts'));
   assert.ok(loaded[firstId] && loaded[secondId]);
 
-  // Default account cannot be deleted
+  // Default account can start login/relogin, but cannot be deleted
+  replies.length=0;
+  await service.startLogin({},'default');
+  assert.equal(replies[0].status,200);
+  assert.equal(replies[0].body.profile,'default');
+  await service.cancelLogin({},'default');
+
   replies.length=0;
   await service.deleteAccount({},'default');
   assert.equal(replies[0].status,400);

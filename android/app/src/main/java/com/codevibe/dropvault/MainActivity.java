@@ -47,14 +47,26 @@ public class MainActivity extends Activity {
     private static final int PICK_SFTP_UPLOAD = 8103;
     private static final int CREATE_SFTP_DOWNLOAD = 8104;
 
-    private final ExecutorService network = Executors.newFixedThreadPool(2);
-    private final Handler updateHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService network = Executors.newFixedThreadPool(6);
+    private final ExecutorService sseExecutor = Executors.newSingleThreadExecutor();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final Object deltaLock = new Object();
+    private String pendingDeltaData;
+    private boolean deltaFlushScheduled;
+    private long lastAutoUpdateCheckMs;
+    private static final long AUTO_UPDATE_INTERVAL_MS = 15 * 60_000L;
+    private static final long DELTA_COALESCE_MS = 50L;
+    private final Runnable flushPendingDelta = this::flushDeltaToWebView;
     private final Runnable foregroundUpdateCheck = new Runnable() {
         @Override
         public void run() {
             if (isFinishing() || isDestroyed()) return;
-            UpdateManager.checkAndPrompt(MainActivity.this);
-            updateHandler.postDelayed(this, 60_000L);
+            long now = System.currentTimeMillis();
+            if (now - lastAutoUpdateCheckMs >= AUTO_UPDATE_INTERVAL_MS) {
+                lastAutoUpdateCheckMs = now;
+                UpdateManager.checkAndPrompt(MainActivity.this);
+            }
+            mainHandler.postDelayed(this, AUTO_UPDATE_INTERVAL_MS);
         }
     };
 
@@ -114,15 +126,28 @@ public class MainActivity extends Activity {
                 }
             });
         eventStream = new ConversationEventStream(
-            network,
+            sseExecutor,
             apiClient::openApiConnection,
             () -> !authStore.apiToken().isEmpty(),
             new ConversationEventStream.Listener() {
                 @Override public void onSnapshot(String data) {
+                    synchronized (deltaLock) {
+                        pendingDeltaData = null;
+                        deltaFlushScheduled = false;
+                    }
+                    mainHandler.removeCallbacks(flushPendingDelta);
                     callJs("window.DropVault.onConversation(" + JSONObject.quote(data) + ")");
                 }
                 @Override public void onDelta(String data) {
-                    callJs("window.DropVault.onConversationDelta(" + JSONObject.quote(data) + ")");
+                    boolean shouldSchedule;
+                    synchronized (deltaLock) {
+                        pendingDeltaData = data;
+                        shouldSchedule = !deltaFlushScheduled;
+                        deltaFlushScheduled = true;
+                    }
+                    if (shouldSchedule) {
+                        mainHandler.postDelayed(flushPendingDelta, DELTA_COALESCE_MS);
+                    }
                 }
             });
         localSsh = new LocalSshManager(this, new LocalSshManager.Callback() {
@@ -208,6 +233,19 @@ public class MainActivity extends Activity {
                 WittBridgeDispatcher.dispatch(message.getData(), webBridge, workspaceCallbacks);
             });
         webView.setWebChromeClient(new WebChromeClient());
+        webView.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
+            Uri uri = Uri.parse(url);
+            if (originPolicy.isTrustedWittHost(uri.getHost())) {
+                String fallback = android.webkit.URLUtil.guessFileName(url, contentDisposition, mimetype);
+                fileTransfer.downloadApiUrl(uri, fallback, mimetype);
+            } else {
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW, uri));
+                } catch (Exception ignored) {
+                    Toast.makeText(MainActivity.this, "无法下载该链接", Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
         final WebViewAssetLoader assetLoader = new WebViewAssetLoader.Builder()
             .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
             .build();
@@ -223,7 +261,18 @@ public class MainActivity extends Activity {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
-                if (originPolicy.isTrustedWittHost(uri.getHost())) return false;
+                if (originPolicy.isTrustedWittHost(uri.getHost())) {
+                    String path = uri.getPath();
+                    if (path != null && (path.startsWith("/vault-api/remote-assist/ssh/download/")
+                            || path.equals("/vault-api/remote-assist/ssh/agent-kit"))) {
+                        String fallback = path.endsWith("agent-kit")
+                            ? "RemoteDev-Standalone-Preconfigured.zip"
+                            : uri.getLastPathSegment();
+                        fileTransfer.downloadApiUrl(uri, fallback, "application/octet-stream");
+                        return true;
+                    }
+                    return false;
+                }
                 try {
                     startActivity(new Intent(Intent.ACTION_VIEW, uri));
                 } catch (Exception ignored) {
@@ -244,6 +293,7 @@ public class MainActivity extends Activity {
                         .put("version", BuildConfig.VERSION_NAME)
                         .put("cacheScope", authStore.cacheScope())
                         .put("supportsSse", true)
+                        .put("fastMode", true)
                         .put("openAccess", BuildConfig.OPEN_ACCESS)
                         .put("taskNotifications", true)
                         .put("workspaceOperations", true)
@@ -413,6 +463,19 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void flushDeltaToWebView() {
+        String data;
+        synchronized (deltaLock) {
+            data = pendingDeltaData;
+            pendingDeltaData = null;
+            deltaFlushScheduled = false;
+        }
+        if (data != null && webView != null && !isFinishing() && !isDestroyed()) {
+            webView.evaluateJavascript(
+                "window.DropVault.onConversationDelta(" + JSONObject.quote(data) + ")", null);
+        }
+    }
+
     private void callJs(String script) {
         runOnUiThread(() -> {
             if (webView != null) webView.evaluateJavascript(script, null);
@@ -436,6 +499,12 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        if (webView != null) webView.resumeTimers();
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         if (webView != null) {
@@ -445,24 +514,34 @@ public class MainActivity extends Activity {
                 "window.DropVault&&window.DropVault.onAppVisibility&&window.DropVault.onAppVisibility(true)",
                 null);
         }
+        flushDeltaToWebView();
         UpdateManager.tryInstallPending(this);
-        updateHandler.removeCallbacks(foregroundUpdateCheck);
-        updateHandler.postDelayed(foregroundUpdateCheck, 1200L);
+        mainHandler.removeCallbacks(foregroundUpdateCheck);
+        mainHandler.postDelayed(foregroundUpdateCheck, 1500L);
         eventStream.onResume();
     }
 
     @Override
     protected void onPause() {
-        updateHandler.removeCallbacks(foregroundUpdateCheck);
+        mainHandler.removeCallbacks(foregroundUpdateCheck);
+        mainHandler.removeCallbacks(flushPendingDelta);
+        synchronized (deltaLock) {
+            deltaFlushScheduled = false;
+        }
         eventStream.onPause();
         if (webView != null) {
             webView.evaluateJavascript(
                 "window.DropVault&&window.DropVault.onAppVisibility&&window.DropVault.onAppVisibility(false)",
                 null);
             webView.onPause();
-            webView.pauseTimers();
         }
         super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        if (webView != null) webView.pauseTimers();
+        super.onStop();
     }
 
     @Override
@@ -483,10 +562,12 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        updateHandler.removeCallbacks(foregroundUpdateCheck);
+        mainHandler.removeCallbacks(foregroundUpdateCheck);
+        mainHandler.removeCallbacks(flushPendingDelta);
         if (receiverRegistered) unregisterReceiver(downloadReceiver);
-        if (eventStream != null) eventStream.unsubscribe();
+        if (eventStream != null) eventStream.shutdown();
         if (localSsh != null) localSsh.shutdown();
+        sseExecutor.shutdownNow();
         network.shutdownNow();
         if (webView != null) {
             webView.destroy();
@@ -528,7 +609,7 @@ public class MainActivity extends Activity {
             apiClient.requestAdmin("codex/accounts", "GET", null, "window.DropVault.onCodexAccounts");
         }
         private void codexLoginRequest(String profile, String action, String method, String callback) {
-            if (profile == null || !profile.matches("^(xuanyu|account4|account5)$")) {
+            if (profile == null || !profile.matches("^(xuanyu|account[0-9]+|gpt-[0-9]+)$")) {
                 callJs("window.DropVault.onAdminError('账号配置不存在')");
                 return;
             }
@@ -537,6 +618,10 @@ public class MainActivity extends Activity {
         }
         @JavascriptInterface public void startCodexLogin(String profile) {
             codexLoginRequest(profile, "start", "POST", "window.DropVault.onCodexLoginStarted");
+        }
+        @JavascriptInterface public void startNewCodexLogin() {
+            apiClient.requestAdmin("codex/accounts/new/login/start", "POST", "{}",
+                "window.DropVault.onCodexLoginStarted");
         }
         @JavascriptInterface public void requestCodexLoginStatus(String profile) {
             codexLoginRequest(profile, "status", "GET", "window.DropVault.onCodexLoginStatus");
@@ -625,6 +710,9 @@ public class MainActivity extends Activity {
         @JavascriptInterface public void sendChatMessage(
                 String id, String text, String attachmentIdsJson) {
             apiClient.sendChatMessage(id, text, attachmentIdsJson);
+        }
+        public void sendChatMessageFast(String id, String text, String ids, String requestId, String toolMode) {
+            apiClient.sendChatMessage(id, text, ids, requestId, toolMode, true);
         }
         @JavascriptInterface public void interruptConversation(String id) {
             apiClient.interruptConversation(id);

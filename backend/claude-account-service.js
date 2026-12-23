@@ -21,6 +21,7 @@ class ClaudeAccountService {
   constructor(options = {}) {
     this.bin = options.bin || "/home/ubuntu/.claude-cli/node_modules/.bin/claude";
     this.root = options.root || "/home/ubuntu/.claude-witt";
+    this.sharedOwner = options.sharedOwner || null;
     this.spawn = options.spawn || spawn;
     this.sendJson = options.sendJson;
     this.readJsonBody = options.readJsonBody;
@@ -29,15 +30,22 @@ class ClaudeAccountService {
     this.logins = new Map();
     this.cached = new Map();
   }
+  resolveOwner(owner) {
+    if (this.sharedOwner && /^(?:legacy|[a-f0-9-]{36})$/.test(this.sharedOwner)) {
+      return this.sharedOwner;
+    }
+    return owner;
+  }
   owner(principal) {
     if (!principal?.admin || !/^(?:legacy|[a-f0-9-]{36})$/.test(principal.userId || "")) {
       throw new Error("仅管理员可连接自己的 Claude 账号");
     }
-    return principal.userId;
+    return this.resolveOwner(principal.userId);
   }
   env(owner) {
-    if (!/^(?:legacy|[a-f0-9-]{36})$/.test(owner)) throw new Error("账号无效");
-    const dir = path.join(this.root, owner);
+    const effectiveOwner = this.resolveOwner(owner);
+    if (!/^(?:legacy|[a-f0-9-]{36})$/.test(effectiveOwner)) throw new Error("账号无效");
+    const dir = path.join(this.root, effectiveOwner);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     fs.chmodSync(dir, 0o700);
     const env = { HOME: "/home/ubuntu", PATH: process.env.PATH, LANG: "C.UTF-8",

@@ -14,6 +14,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Encapsulates all authenticated HTTP API calls between the Android shell and Witt backend,
@@ -28,6 +29,7 @@ final class WittApiClient {
     private final WittOriginPolicy originPolicy;
     private final AuthTokenStore authStore;
     private final JsCaller jsCaller;
+    private final AtomicBoolean conversationsInFlight = new AtomicBoolean(false);
 
     WittApiClient(ExecutorService network, WittOriginPolicy originPolicy,
                   AuthTokenStore authStore, JsCaller jsCaller) {
@@ -41,17 +43,17 @@ final class WittApiClient {
         HttpURLConnection connection = (HttpURLConnection)
             new URL(originPolicy.activeApiUrl() + endpoint).openConnection();
         connection.setRequestMethod(method);
-        connection.setConnectTimeout(15_000);
-        connection.setReadTimeout(30_000);
+        connection.setConnectTimeout(8_000);
+        connection.setReadTimeout(20_000);
         connection.setRequestProperty("Authorization", "Bearer " + authStore.apiToken());
         return connection;
     }
 
     static String readBody(InputStream stream) throws Exception {
         if (stream == null) return "";
-        try (BufferedInputStream input = new BufferedInputStream(stream);
-             ByteArrayOutputStream output = new ByteArrayOutputStream()) {
-            byte[] buffer = new byte[4096];
+        try (BufferedInputStream input = new BufferedInputStream(stream, 16384);
+             ByteArrayOutputStream output = new ByteArrayOutputStream(8192)) {
+            byte[] buffer = new byte[16384];
             int read;
             while ((read = input.read(buffer)) >= 0) output.write(buffer, 0, read);
             return output.toString(StandardCharsets.UTF_8.name());
@@ -331,13 +333,20 @@ final class WittApiClient {
         if (requestId == null || !requestId.matches("[a-zA-Z0-9_-]{8,100}")) return;
         String clean = endpoint == null ? "" : endpoint.split("\\?", 2)[0];
         boolean allowed = clean.matches("chat/(projects|schedules)(/[a-f0-9-]{36}(/(conversations|run))?)?")
-            || clean.matches("chat/conversations/[a-f0-9-]{36}/(cancel|retry|artifact-content)")
+            || clean.matches("chat/conversations/[a-f0-9-]{36}/(cancel|retry|artifact-content|turns)")
             || clean.equals("chat/notifications")
+            || clean.equals("chat/usage/all")
+            || clean.equals("chat/files-base64")
             || clean.equals("auth/pair-code")
             || clean.equals("auth/my-devices")
             || clean.matches("auth/my-devices/[a-f0-9-]{36}/(disable|note)")
             || clean.matches("windows-nodes(/[a-f0-9-]{36}/tasks)?")
-            || clean.equals("windows-nodes/pair");
+            || clean.equals("windows-nodes/pair")
+            || clean.equals("remote-assist/ssh/peers")
+            || clean.equals("remote-assist/ssh/pair/create")
+            || clean.equals("remote-assist/ssh/pair/poll")
+            || clean.equals("remote-assist/ssh/import")
+            || clean.matches("remote-assist/ssh/peers/[a-zA-Z0-9._-]{1,80}/(test|delete)");
         if (!allowed || endpoint.contains("..") ||
                 !("GET".equals(method) || "POST".equals(method) || "PATCH".equals(method))) {
             callJs("window.WittFeatures?.onResponse(" + JSONObject.quote(requestId) +
@@ -372,7 +381,26 @@ final class WittApiClient {
     }
 
     void requestConversations() {
-        requestChat("conversations", "window.DropVault.onConversations", "window.DropVault.onChatError");
+        if (!conversationsInFlight.compareAndSet(false, true)) return;
+        network.execute(() -> {
+            HttpURLConnection connection = null;
+            try {
+                connection = openApiConnection("chat/conversations", "GET");
+                int status = connection.getResponseCode();
+                String response = readBody(status >= 200 && status < 300
+                    ? connection.getInputStream() : connection.getErrorStream());
+                if (status >= 200 && status < 300) {
+                    callJs("window.DropVault.onConversations(" + JSONObject.quote(response) + ")");
+                } else {
+                    callJs("window.DropVault.onChatError(" + JSONObject.quote(apiError(response)) + ")");
+                }
+            } catch (Exception error) {
+                callJs("window.DropVault.onChatError(" + JSONObject.quote("网络异常，请重试") + ")");
+            } finally {
+                conversationsInFlight.set(false);
+                if (connection != null) connection.disconnect();
+            }
+        });
     }
 
     void requestCapabilities() {
@@ -410,7 +438,7 @@ final class WittApiClient {
     }
 
     void requestConversation(String id) {
-        requestChat("conversations/" + id, "window.DropVault.onConversation", "window.DropVault.onChatError");
+        requestChat("conversations/" + id + "?view=latest", "window.DropVault.onConversation", "window.DropVault.onChatError");
     }
 
     void requestConversationDelta(String id) {
@@ -584,6 +612,11 @@ final class WittApiClient {
     }
 
     void sendChatMessage(String conversationId, String text, String attachmentIdsJson) {
+        sendChatMessage(conversationId, text, attachmentIdsJson, "", "", false);
+    }
+
+    void sendChatMessage(String conversationId, String text, String attachmentIdsJson,
+                         String requestId, String toolMode, boolean fastMode) {
         network.execute(() -> {
             HttpURLConnection connection = null;
             try {
@@ -593,6 +626,9 @@ final class WittApiClient {
                 JSONObject payload = new JSONObject()
                     .put("text", text)
                     .put("attachmentIds", attachmentIds);
+                if (fastMode) payload.put("fastMode", true);
+                if (!requestId.isEmpty()) payload.put("clientRequestId", requestId);
+                if (!toolMode.isEmpty()) payload.put("toolMode", toolMode);
                 byte[] body = payload.toString().getBytes(StandardCharsets.UTF_8);
                 connection = openApiConnection("chat/conversations/" + conversationId + "/messages", "POST");
                 connection.setDoOutput(true);

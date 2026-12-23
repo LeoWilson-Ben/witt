@@ -85,7 +85,7 @@ class ChatService {
     this.deliveryRoots = this.deliveryRootsFor();
     this.activeTurns = new Map();
     const concurrency = Number(options.maxConcurrentTurns ?? process.env.WITT_MAX_CONCURRENT_TURNS ?? 3);
-    this.maxConcurrentTurns = Number.isFinite(concurrency) ? Math.max(1, Math.min(8, Math.floor(concurrency))) : 3;
+    this.maxConcurrentTurns = Number.isFinite(concurrency) ? Math.max(1, Math.min(3, Math.floor(concurrency))) : 3;
     this.lastUsageConversationId = null;
     this.usageCache = new Map();
     this.capabilityCache = new Map();
@@ -181,18 +181,6 @@ class ChatService {
     if (this.workspace) this.workspace.queueCache = null;
     this.store.save(conversation);
     this.scheduleConversationEvent(conversation.id);
-    const existing = this.jsonCheckpoints.get(conversation.id);
-    if (existing) {
-      existing.conversation = conversation;
-      return;
-    }
-    const checkpoint = { conversation };
-    checkpoint.timer = setTimeout(() => {
-      this.jsonCheckpoints.delete(conversation.id);
-      this.writeJsonCheckpoint(checkpoint.conversation);
-    }, 2_000);
-    checkpoint.timer.unref();
-    this.jsonCheckpoints.set(conversation.id, checkpoint);
   }
 
   scheduleConversationEvent(conversationId) {
@@ -264,7 +252,7 @@ class ChatService {
         return true;
       }).map(({ details, ...entry }) => ({
         ...entry,
-        hasDetails: Boolean(details),
+        hasDetails: Boolean(details || entry.hasDetails),
       })),
     };
   }
@@ -397,16 +385,144 @@ class ChatService {
     return `设备 ${crypto.createHash("sha256").update(`${this.chatDir}\0${deviceId}`).digest("hex").slice(0, 6).toUpperCase()}`;
   }
 
+  publicConversationTurns(conversation) {
+    const collapse = (text) => String(text || "").replace(/\s+/g, " ").trim();
+    const truncate = (text, maxLen) => {
+      const clean = collapse(text);
+      return clean.length <= maxLen ? clean : clean.slice(0, maxLen).trimEnd() + "…";
+    };
+    const extractAssistantBrief = (assistants) => {
+      if (!assistants.length) return "等待回复";
+      for (let i = assistants.length - 1; i >= 0; i -= 1) {
+        const msg = assistants[i];
+        const stream = Array.isArray(msg.stream) ? msg.stream : [];
+        for (let j = stream.length - 1; j >= 0; j -= 1) {
+          if (stream[j]?.kind === "message" && stream[j]?.phase === "final_answer") {
+            const txt = collapse(stream[j].text);
+            if (txt) return truncate(txt, 220);
+          }
+        }
+        const direct = collapse(msg.text);
+        if (direct) return truncate(direct, 220);
+        for (let j = stream.length - 1; j >= 0; j -= 1) {
+          if (stream[j]?.kind === "message") {
+            const txt = collapse(stream[j].text);
+            if (txt) return truncate(txt, 220);
+          }
+        }
+      }
+      const latest = assistants[assistants.length - 1];
+      if (latest.status === "running" || latest.status === "queued") return "正在生成回复…";
+      if (latest.status === "failed") return "执行未完成";
+      if (latest.status === "interrupted") return "执行已暂停";
+      if (Array.isArray(latest.images) && latest.images.length) return "[图片回复]";
+      if (Array.isArray(latest.artifacts) && latest.artifacts.length) return "[文件回复]";
+      return "已完成";
+    };
+
+    const messages = Array.isArray(conversation.messages) ? conversation.messages : [];
+    const turns = [];
+    for (let i = 0; i < messages.length; i += 1) {
+      const msg = messages[i];
+      if (!msg || msg.role !== "user") continue;
+      const assistants = [];
+      let j = i + 1;
+      while (j < messages.length && messages[j]?.role !== "user") {
+        if (messages[j]?.role === "assistant") assistants.push(messages[j]);
+        j += 1;
+      }
+      let userText = truncate(msg.text, 120);
+      if (!userText) {
+        const firstAtt = Array.isArray(msg.attachments) ? msg.attachments[0] : null;
+        if (firstAtt?.name) userText = truncate(`[附件] ${firstAtt.name}`, 120);
+        else if (Array.isArray(msg.attachments) && msg.attachments.length) userText = `[${msg.attachments.length} 个附件]`;
+        else userText = "[消息]";
+      }
+      turns.push({
+        id: msg.id,
+        messageIndex: i,
+        userText,
+        replyText: extractAssistantBrief(assistants),
+        createdAt: msg.createdAt || "",
+      });
+    }
+    return {
+      conversationId: conversation.id,
+      totalMessages: messages.length,
+      turns,
+    };
+  }
+
+  publicConversationTurnsFromRows(conversationId, rows) {
+    const collapse = (text) => String(text || "").replace(/\s+/g, " ").trim();
+    const truncate = (text, maxLen) => {
+      const clean = collapse(text);
+      return clean.length <= maxLen ? clean : clean.slice(0, maxLen).trimEnd() + "…";
+    };
+    const extractAssistantBrief = (assistants) => {
+      if (!assistants.length) return "等待回复";
+      for (let i = assistants.length - 1; i >= 0; i -= 1) {
+        const msg = assistants[i];
+        const finalText = collapse(msg.finalStreamText);
+        if (finalText) return truncate(finalText, 220);
+        const direct = collapse(msg.text);
+        if (direct) return truncate(direct, 220);
+        const anyStream = collapse(msg.anyStreamText);
+        if (anyStream) return truncate(anyStream, 220);
+      }
+      const latest = assistants[assistants.length - 1];
+      if (latest.status === "running" || latest.status === "queued") return "正在生成回复…";
+      if (latest.status === "failed") return "执行未完成";
+      if (latest.status === "interrupted") return "执行已暂停";
+      if (Number(latest.imageCount) > 0) return "[图片回复]";
+      if (Number(latest.artifactCount) > 0) return "[文件回复]";
+      return "已完成";
+    };
+    const list = Array.isArray(rows) ? rows : [];
+    const turns = [];
+    for (let i = 0; i < list.length; i += 1) {
+      const msg = list[i];
+      if (!msg || msg.role !== "user") continue;
+      const assistants = [];
+      let j = i + 1;
+      while (j < list.length && list[j]?.role !== "user") {
+        if (list[j]?.role === "assistant") assistants.push(list[j]);
+        j += 1;
+      }
+      let userText = truncate(msg.text, 120);
+      if (!userText) {
+        if (msg.firstAttachmentName) userText = truncate(`[附件] ${msg.firstAttachmentName}`, 120);
+        else if (Number(msg.attachmentCount) > 0) userText = `[${Number(msg.attachmentCount)} 个附件]`;
+        else userText = "[消息]";
+      }
+      turns.push({
+        id: msg.id,
+        messageIndex: i,
+        userText,
+        replyText: extractAssistantBrief(assistants),
+        createdAt: msg.createdAt || "",
+      });
+    }
+    return {
+      conversationId,
+      totalMessages: list.length,
+      turns,
+    };
+  }
+
   publicConversationDelta(conversation) {
-    const lastAssistantIndex = conversation.messages.findLastIndex(
+    const messages = conversation.messages || [];
+    const offset = Number.isInteger(conversation.messageOffset) ? conversation.messageOffset : 0;
+    const totalMessages = conversation.totalMessages ?? (offset + messages.length);
+    const lastAssistantIndex = messages.findLastIndex(
       (message) => message.role === "assistant");
-    const replaceFrom = lastAssistantIndex >= 0
-      ? lastAssistantIndex : Math.max(0, conversation.messages.length - 2);
+    const localFrom = lastAssistantIndex >= 0
+      ? lastAssistantIndex : Math.max(0, messages.length - 2);
     return {
       conversation: this.publicConversation(conversation, false),
-      replaceFrom,
-      totalMessages: conversation.messages.length,
-      messages: conversation.messages.slice(replaceFrom)
+      replaceFrom: offset + localFrom,
+      totalMessages,
+      messages: messages.slice(localFrom)
         .map((message) => this.publicMessage(message)),
     };
   }
@@ -465,7 +581,7 @@ class ChatService {
   profileFor(conversation) {
     const requested = String(conversation?.codexProfile || "default");
     const profile=this.codexProfiles[requested] || this.codexProfiles.default;
-    if (String(conversation?.model || "").startsWith("stellarbit:") && (profile.provider === "antigravity" || profile.provider === "antigravity2")) return {...profile,codexHome:this.codexProfiles.default.codexHome};
+    if ((String(conversation?.model || "").startsWith("stellarbit:") || String(conversation?.model || "").startsWith("autodl:")) && (profile.provider === "antigravity" || profile.provider === "antigravity2")) return {...profile,codexHome:this.codexProfiles.default.codexHome};
     return profile.provider && this.providerRuntime ? {...profile,codexHome:this.providerRuntime.home(profile.provider)} : profile;
   }
 
@@ -701,9 +817,32 @@ class ChatService {
       return true;
     }
 
+    const turnsMatch = url.pathname.match(/^\/chat\/conversations\/([a-f0-9-]{36})\/turns$/);
+    if (req.method === "GET" && turnsMatch) {
+      const turnsData = this.store.loadTurnsData(turnsMatch[1]);
+      if (turnsData) {
+        if (turnsData.archived) {
+          this.sendJson(res, 404, { error: "对话不存在" });
+          return true;
+        }
+        const payload = turnsData.cachedConversation
+          ? this.publicConversationTurns(turnsData.cachedConversation)
+          : this.publicConversationTurnsFromRows(turnsMatch[1], turnsData.rows);
+        this.sendJson(res, 200, payload);
+        return true;
+      }
+      const conversation = this.readConversation(turnsMatch[1]);
+      if (!conversation || conversation.archived) {
+        this.sendJson(res, 404, { error: "对话不存在" });
+        return true;
+      }
+      this.sendJson(res, 200, this.publicConversationTurns(conversation));
+      return true;
+    }
+
     const syncMatch = url.pathname.match(/^\/chat\/conversations\/([a-f0-9-]{36})\/sync$/);
     if (req.method === "GET" && syncMatch) {
-      const conversation = this.readConversation(syncMatch[1]);
+      const conversation = this.store.loadLatest(syncMatch[1]) || this.readConversation(syncMatch[1]);
       if (!conversation || conversation.archived) {
         this.sendJson(res, 404, { error: "对话不存在" });
         return true;
@@ -1109,7 +1248,7 @@ class ChatService {
         this.sendJson(res, 409, { error: "当前对话正在处理，完成后再切换" });
         return;
       }
-      const route = m => String(m).startsWith('stellarbit:') ? 'stellarbit' : DEEPSEEK_MODELS.has(m) ? 'deepseek' : 'default';
+      const route = m => String(m).startsWith('stellarbit:') ? 'stellarbit' : String(m).startsWith('autodl:') ? 'autodl' : DEEPSEEK_MODELS.has(m) ? 'deepseek' : 'default';
       const providerChanged = route(requestedModel) !== route(conversation.model);
       if (conversation.codexThreadId && providerChanged) {
         conversation.codexThreadId = null;
@@ -1177,6 +1316,8 @@ class ChatService {
         return;
       }
       const text = String(body?.text || "").trim();
+      const fastMode = body?.fastMode === true && !this.profileFor(conversation).provider &&
+        /^gpt-/.test(conversation.model);
       const rawToolMode = String(body?.toolMode || "").trim();
       const toolMode = ["canvas", "research", "research_run", "image", "search"].includes(rawToolMode) ? rawToolMode : "";
       const attachmentIds = Array.isArray(body?.attachmentIds)
@@ -1188,7 +1329,7 @@ class ChatService {
         return;
       }
       const requestFingerprint = crypto.createHash("sha256")
-        .update(JSON.stringify({ text, attachmentIds, toolMode })).digest("hex");
+        .update(JSON.stringify({ text, attachmentIds, toolMode, ...(fastMode ? { fastMode } : {}) })).digest("hex");
       if (clientRequestId) {
         const duplicate = conversation.messages.find((message) => message.role === "user" &&
           message.senderDeviceId === deviceId && message.clientRequestId === clientRequestId);
@@ -1221,6 +1362,7 @@ class ChatService {
         role: "user",
         text,
         ...(toolMode ? { toolMode } : {}),
+        ...(fastMode ? { fastMode: true } : {}),
         senderDeviceId: deviceId,
         ...(clientRequestId ? { clientRequestId, requestFingerprint } : {}),
         attachments: attachments.map(({ path: ignored, ...attachment }) => attachment),
@@ -1234,6 +1376,19 @@ class ChatService {
           message.id === active.messageId && message.role === "assistant")
         : null;
       if (activeAssistant) {
+        if (active.pendingApprovals?.size) {
+          for (const [pendingId, pendingEntry] of [...active.pendingApprovals.entries()]) {
+            if (pendingEntry?.method !== "item/tool/requestUserInput") continue;
+            active.pendingApprovals.delete(pendingId);
+            const streamApproval = (activeAssistant.stream || []).find((item) =>
+              item.kind === "approval" && item.approvalId === pendingId && item.status === "pending");
+            if (streamApproval) {
+              streamApproval.status = "accepted";
+              streamApproval.resolutionLabel = "已改用文字回复";
+              streamApproval.resolvedAt = now;
+            }
+          }
+        }
         userMessage.status = "running";
         userMessage.steeredInto = activeAssistant.id;
         userMessage.steerAtStreamIndex = Array.isArray(activeAssistant.stream)
@@ -2138,6 +2293,7 @@ class ChatService {
         input: this.buildInputs(latestConversation, user, attachments, false),
         model,
         effort: reasoning,
+        ...(user.fastMode && !profile.provider && /^gpt-/.test(model) ? { serviceTierForTurn: "priority" } : {}),
         cwd: workDir,
         approvalPolicy: policy.approvalPolicy,
       });
@@ -2797,9 +2953,12 @@ class ChatService {
   sendArtifactPreview(res, artifact) { return this._media().sendArtifactPreview(res, artifact); }
 
   streamDetails(res, conversationId, messageId, entryId) {
-    const conversation = this.readConversation(conversationId);
-    const message = conversation?.messages.find((item) => item.id === messageId);
-    const entry = message?.stream?.find((item) => item.id === entryId);
+    let entry = this.store.loadStreamDetail(conversationId, messageId, entryId);
+    if (!entry) {
+      const conversation = this.readConversation(conversationId);
+      const message = conversation?.messages.find((item) => item.id === messageId);
+      entry = message?.stream?.find((item) => item.id === entryId) || null;
+    }
     if (!entry?.details || !["command", "file", "tool", "plan", "reasoning", "collab"].includes(entry.kind)) {
       this.sendJson(res, 404, { error: "这条过程记录没有可查看的详情" });
       return;

@@ -75,28 +75,41 @@ function normalizeQuota(data) {
 }
 
 async function readQuota(service, owner) {
+  const effectiveOwner = typeof service.resolveOwner === 'function' ? service.resolveOwner(owner) : owner;
   service.quotaCache ||= new Map(); service.quotaPending ||= new Map();
-  const cache = service.quotaCache.get(owner);
+  const cache = service.quotaCache.get(effectiveOwner);
   if (cache && Date.now() - cache.at < 30000) return cache.value;
-  if (service.quotaPending.has(owner)) return service.quotaPending.get(owner);
+  if (service.quotaPending.has(effectiveOwner)) return service.quotaPending.get(effectiveOwner);
   const pending = new Promise(resolve => {
     let out = '', err = '', done = false, timer;
     const finish = (value) => { if (done) return; done = true; clearTimeout(timer); resolve(value); };
     const failed = (message, errorCode = 'unavailable') => ({ available: false, groups: [], errorCode, message, checkedAt: new Date().toISOString() });
     try {
-      const env = service.env(owner);
+      const env = service.env(effectiveOwner);
       const child = service.spawn(service.bin, ['--log-file', '/dev/null', '-p', '/usage', '--output-format', 'json'], {
         cwd: env.HOME, env, stdio: ['ignore', 'pipe', 'pipe'],
       });
-      timer = setTimeout(() => { finish(failed('额度读取超时，请稍后刷新', 'timeout')); child.kill(); }, 20000);
+      timer = setTimeout(() => { finish(failed('额度读取超时，请稍后刷新', 'timeout')); child.kill(); }, 45000);
+      const checkAuthPrompt = (text) => {
+        if (/authentication required|please visit the url to log in/i.test(text)) {
+          finish(failed('账号授权已失效或未登录，请重新登录', 'unauthenticated'));
+          child.kill();
+          return true;
+        }
+        return false;
+      };
       child.stdout.on('data', chunk => {
         if (done) return;
-        out += chunk.toString();
+        const s = chunk.toString();
+        out += s;
+        if (checkAuthPrompt(s)) return;
         if (out.length > 262144) { out = ''; finish(failed('额度返回异常，请稍后刷新')); child.kill(); }
       });
       child.stderr.on('data', chunk => {
         if (done) return;
-        if (err.length < 4096) err += chunk.toString();
+        const s = chunk.toString();
+        if (err.length < 4096) err += s;
+        checkAuthPrompt(s);
       });
       child.on('error', () => finish(failed('无法启动反重力额度查询，请稍后重试')));
       child.on('close', code => {
@@ -107,7 +120,7 @@ async function readQuota(service, owner) {
         if (code === 0 && parsed && String(parsed.status).toUpperCase() === 'SUCCESS' && parsed.command?.name === 'usage') {
           const value = normalizeQuota(parsed.command.data);
           if (value.available) {
-            service.quotaCache.set(owner, { at: Date.now(), value });
+            service.quotaCache.set(effectiveOwner, { at: Date.now(), value });
           } else {
             value.message = '官方暂未返回可用额度，请确认账号已登录后刷新';
           }
@@ -117,13 +130,13 @@ async function readQuota(service, owner) {
         const classified = classifyQuotaError(`${parsed?.error || ''}\n${err}`);
         const value = failed(classified.message, classified.errorCode);
         if (classified.errorCode === 'region_ineligible') {
-          service.quotaCache.set(owner, { at: Date.now(), value });
+          service.quotaCache.set(effectiveOwner, { at: Date.now(), value });
         }
         finish(value);
       });
     } catch { finish(failed('暂时无法读取反重力额度')); }
   });
-  service.quotaPending.set(owner, pending);
-  try { return await pending; } finally { service.quotaPending.delete(owner); }
+  service.quotaPending.set(effectiveOwner, pending);
+  try { return await pending; } finally { service.quotaPending.delete(effectiveOwner); }
 }
 module.exports = { normalizeQuota, readQuota, classifyQuotaError, summarizeQuota };

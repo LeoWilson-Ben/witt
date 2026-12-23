@@ -16,6 +16,7 @@ const OVERLAY_FILES = [
   "xuanyu-build-panel.css",
   "web-desktop-adapt.css",
   "witt-features.css",
+  "turn-navigator.css",
 ];
 
 // Safe CSS minifier: strips comments and collapses non-semantic whitespace

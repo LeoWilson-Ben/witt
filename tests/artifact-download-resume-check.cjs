@@ -50,6 +50,9 @@ function request(port, method, reqPath, headers = {}) {
   const messageId = "22222222-2222-4222-8222-222222222222";
   const artifactId = "33333333-3333-4333-8333-333333333333";
 
+  const videoId = "44444444-4444-4444-8444-444444444444";
+  const videoPath = path.join(tmpDir, "legacy.MP4");
+  fs.copyFileSync(filePath, videoPath);
   const fakeService = {
     deliveryRoots: [fs.realpathSync(tmpDir)],
     readConversation: (id) => (id === conversationId ? {
@@ -62,7 +65,7 @@ function request(port, method, reqPath, headers = {}) {
           size: content.length,
           mimeType: "application/octet-stream",
           sourcePath: filePath,
-        }],
+        }, { id: videoId, name: "legacy.MP4", mimeType: "application/octet-stream", sourcePath: videoPath }],
       }],
     } : null),
     sendJson: (res, status, payload) => {
@@ -79,7 +82,11 @@ function request(port, method, reqPath, headers = {}) {
   assert.equal(issued.size, 26);
 
   const server = http.createServer((req, res) => {
-    if (req.url === "/direct") {
+    if (req.url.startsWith("/video")) {
+      media.downloadArtifact(req, res, conversationId, messageId, videoId);
+      return;
+    }
+    if (req.url.split("?")[0] === "/direct") {
       media.downloadArtifact(req, res, conversationId, messageId, artifactId);
       return;
     }
@@ -104,6 +111,17 @@ function request(port, method, reqPath, headers = {}) {
     assert.equal(headRes.headers["content-length"], "26");
     assert.ok(headRes.headers.etag);
     assert.equal(headRes.body.length, 0);
+
+    const inline = await request(port, "GET", "/video?play=1", { Range: "bytes=2-5" });
+    assert.equal(inline.status, 206);
+    assert.equal(inline.headers["content-type"], "video/mp4");
+    assert.match(inline.headers["content-disposition"], /^inline;/);
+    assert.equal(inline.body.toString(), "cdef");
+    const original = await request(port, "HEAD", "/video");
+    const unrelated = await request(port, "HEAD", "/direct?play=1");
+    for (const response of [original, unrelated]) {
+      assert.match(response.headers["content-disposition"], /^attachment;/);
+    }
 
     // Full GET
     const fullRes = await request(port, "GET", "/direct");

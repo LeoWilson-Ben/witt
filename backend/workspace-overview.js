@@ -237,6 +237,16 @@ async function probeServerCluster({
   return results;
 }
 
+async function configuredClusterServers() {
+  try {
+    const node = JSON.parse(await fs.readFile("/etc/witt/cloud-kong/node.json", "utf8"));
+    if (node.id === "kong-aliyun-shanghai" && net.isIPv4(node.ip)) return [...CLUSTER_SERVERS, node];
+  } catch (error) {
+    if (error.code !== "ENOENT") console.warn("无法读取孔的阿里云节点配置");
+  }
+  return CLUSTER_SERVERS;
+}
+
 // Status checks are read-only and demand-driven. Never return credential contents or
 // infer that a present file means authentication succeeded. Cache per user directory.
 async function workspaceOverview({ workDir = "", dataDir = "", includeAllServices = false, clusterOnly = false } = {}) {
@@ -251,7 +261,7 @@ async function workspaceOverview({ workDir = "", dataDir = "", includeAllService
       .map(async ([id, name, unit]) => ({ id, name, status: await serviceState(unit) })));
     const [discovery, serverCluster] = await Promise.all([
       (includeAllServices && !clusterOnly) ? discoverServiceStatus() : Promise.resolve({ services, serviceDiscovery: { available: true, complete: !clusterOnly, scope: clusterOnly ? "cluster" : "limited" } }),
-      includeAllServices ? probeServerCluster({ gcpIpSync: syncGcpExternalIps }) : Promise.resolve([]),
+      includeAllServices ? configuredClusterServers().then(servers => probeServerCluster({ servers, gcpIpSync: syncGcpExternalIps })) : Promise.resolve([]),
     ]);
     const connections = [];
     if (isXuanyu) {

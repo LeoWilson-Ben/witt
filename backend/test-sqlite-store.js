@@ -177,3 +177,29 @@ test("message lookup respects unpersisted removals and task summaries survive co
   cached.messages = cached.messages.filter((message) => message.id !== "a-1");
   assert.equal(store.findConversationIdByMessageId("a-1"), null);
 });
+
+test("stream_details are externalized out of messages.payload_json and fetched cold without cache hydration", (t) => {
+  const store = fixture(t);
+  const value = conversation("ext", 4);
+  const bigOutput = "line-output-".repeat(2000);
+  value.messages[1].stream = [
+    { id: "cmd-1", kind: "command", status: "completed", label: "run check", details: { output: bigOutput } },
+  ];
+  store.save(value, { immediate: true });
+  // Live in-memory object retains details intact
+  assert.equal(value.messages[1].stream[0].details.output, bigOutput);
+  // SQLite messages row stays lean without inline details blob
+  const rawRow = store.selectMessageById.get("ext", "ext-1").payload_json;
+  assert.equal(rawRow.includes("line-output-"), false);
+  const parsedRow = JSON.parse(rawRow);
+  assert.equal(parsedRow.stream[0].hasDetails, true);
+  assert.equal(parsedRow.stream[0].details, undefined);
+  // Cold fetch of stream detail and turns must not populate conversation cache
+  unload(store);
+  const detail = store.loadStreamDetail("ext", "ext-1", "cmd-1");
+  assert.equal(detail.details.output, bigOutput);
+  const turnsData = store.loadTurnsData("ext");
+  assert.equal(turnsData.archived, false);
+  assert.equal(turnsData.rows.length, 4);
+  assert.equal(store.cache.size, 0);
+});

@@ -2417,8 +2417,8 @@
     form.querySelector(".approval-submit").hidden = index !== slides.length - 1;
     form.querySelectorAll(".approval-dots i").forEach((dot, dotIndex) =>
       dot.classList.toggle("active", dotIndex === index));
-    const page = form.closest(".approval-card")?.querySelector("[data-approval-page]");
-    if (page) page.textContent = `${index + 1} / ${slides.length}`;
+    const page = form.closest(".approval-card")?.querySelector("header [data-approval-page]");
+    if (page && page !== form) page.textContent = `${index + 1} / ${slides.length}`;
   }
 
   function setApprovalPage(form, requestedIndex, smooth = true) {

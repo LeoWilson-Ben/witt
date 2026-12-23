@@ -94,6 +94,8 @@
     requestDismiss(cb) {
       dismissFn = cb;
       appReady = true;
+      // Browser startup never waits for the end of the intro.
+      if (browser) videoDone = true;
       tryFinish();
     },
     skip() {
@@ -101,6 +103,17 @@
     },
   };
 
+  const browser = !window.WittNative && !window.DropVaultAndroid;
+  if (browser && skipBtn) {
+    // Offer a manual retry even when the main bundle never initializes.
+    schedule(() => {
+      if (appReady || !boot.isConnected || boot.classList.contains("leaving")) return;
+      skipBtn.textContent = "连接较慢，点击重新加载";
+      skipBtn.setAttribute("aria-label", skipBtn.textContent);
+      skipBtn.style.opacity = "1";
+      skipBtn.addEventListener("click", () => location.reload(), { once: true });
+    }, 12000);
+  }
   if (motion.matches || !video) {
     lockup.classList.add("focus");
     videoDone = true;
@@ -111,6 +124,7 @@
   if (skipBtn) skipBtn.addEventListener("click", onSkip);
   window.addEventListener("keydown", onKeyDown);
 
+  if (video.dataset.src) video.src = video.dataset.src;
   video.muted = true;
   video.playsInline = true;
   video.addEventListener("loadeddata", onVideoReady);

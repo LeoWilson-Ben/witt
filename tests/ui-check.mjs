@@ -1322,9 +1322,8 @@ await page.screenshot({ path: "tests/ui-night-mobile.png", fullPage: true });
 await page.locator("#closeDrawer").click();
 await page.waitForTimeout(400);
 await page.screenshot({ path: "tests/ui-night-chat-mobile.png", fullPage: true });
-await page.locator("#menuButton").click();
-await page.locator("#profileButton").click();
-await page.locator(".usage-grid").waitFor();
+await page.locator("#composerQuotaPill").click();
+await page.locator("#usageContent .quota-window").waitFor();
 await page.screenshot({ path: "tests/ui-night-profile-mobile.png", fullPage: true });
 await page.locator("#closeProfile").click();
 await page.locator("#menuButton").click();
@@ -1341,23 +1340,15 @@ const originalDay = await page.evaluate(() => ({
 if (originalDay.videos !== 0 || originalDay.cinematicStylesheet || originalDay.themeColor !== "#f3f5f8") {
   throw new Error(`Day theme retained legacy cinematic resources: ${JSON.stringify(originalDay)}`);
 }
-await page.locator("#profileButton").click();
-await page.locator(".usage-grid").waitFor();
-if ((await page.locator(".usage-day").count()) !== 112) {
-  throw new Error("Token usage heatmap did not render 16 weeks");
+await page.locator("#closeDrawer").click();
+await page.locator("#composerQuotaPill").click();
+await page.locator("#usageContent .quota-window").waitFor();
+if ((await page.locator("#usageContent progress").getAttribute("value")) !== "96") {
+  throw new Error("The weekly quota should show 96% remaining");
 }
-if ((await page.locator(".usage-insight").count()) !== 1) {
-  throw new Error("Recent activity insight did not render beside the heatmap");
+if (await page.locator("#usageContent .usage-grid, #usageContent .quota-history").count()) {
+  throw new Error("Usage history should not appear in the quota sheet");
 }
-if (!(await page.locator(".usage-stats").textContent()).includes("1.2M")) {
-  throw new Error("Token usage summary did not render");
-}
-if ((await page.locator(".quota-actions").count()) !== 1) throw new Error("Quota actions did not render");
-if (!(await page.locator(".weekly-quota-summary").textContent()).includes("剩余 96%")) {
-  throw new Error("Weekly quota did not render in the profile");
-}
-if (await page.locator(".usage-capacity").count()) throw new Error("Legacy capacity card is still rendered");
-if ((await page.locator(".glow-reset").count()) !== 1) throw new Error("Glowing reset control did not render");
 await page.locator("[data-reset-rate-limit]").click();
 await page.locator("#quotaConfirm.open").waitFor();
 if ((await page.locator("#quotaConfirm").textContent()).includes("https://")) {

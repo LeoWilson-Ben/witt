@@ -458,6 +458,7 @@ class MediaArtifacts {
   mimeType(filePath) {
     const extension = path.extname(filePath).toLowerCase();
     return ({
+      ".mp4": "video/mp4",
       ".apk": "application/vnd.android.package-archive",
       ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
       ".xlsb": "application/vnd.ms-excel.sheet.binary.macroEnabled.12",
@@ -486,13 +487,15 @@ class MediaArtifacts {
     const asciiFallback = String(artifact.name || "download")
       .replace(/[^\x20-\x7e]/g, "_")
       .replace(/["\\]/g, "_") || "download";
+    const inlineVideo = /\.mp4$/i.test(artifact.name) &&
+      new URL(req?.url || "/", "http://localhost").searchParams.get("play") === "1";
     const baseHeaders = {
       "Cache-Control": "private, no-cache",
       "Accept-Ranges": "bytes",
       "ETag": etag,
       "Last-Modified": lastModified,
-      "Content-Type": artifact.mimeType || verified.mimeType,
-      "Content-Disposition": `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`,
+      "Content-Type": inlineVideo ? "video/mp4" : artifact.mimeType || verified.mimeType,
+      "Content-Disposition": `${inlineVideo ? "inline" : "attachment"}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`,
       "X-Content-Type-Options": "nosniff",
     };
 

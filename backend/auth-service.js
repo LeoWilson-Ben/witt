@@ -7,7 +7,7 @@ const { AuthStore } = require("./sqlite-store");
 
 const ID = /^[a-f0-9-]{36}$/;
 const TOKEN_BYTES = 32;
-const CODEX_PROFILE_IDS = new Set(["default", "xuanyu", "account4", "account5", "antigravity"]);
+const CODEX_PROFILE_IDS = new Set(["default", "xuanyu", "account4", "account5", "antigravity", "antigravity2"]);
 const PAIR_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const PAIR_TTL_MS = 15 * 60 * 1000;
 
@@ -49,9 +49,16 @@ class AuthService {
     this.getCodexProfileIds = typeof options.getCodexProfileIds === "function" ? options.getCodexProfileIds : null;
     fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     this.file = path.join(this.dir, "auth.json");
+    this.inviteOwnerFile = path.join(this.dir, "invite-owner-id");
+    this.inviteOwnerId = fs.existsSync(this.inviteOwnerFile)
+      ? fs.readFileSync(this.inviteOwnerFile, "utf8").trim() : "";
     this.store = new AuthStore(this.dir);
     const legacy = this.readJson();
     if (!this.store.load() && legacy) this.store.save(legacy);
+  }
+
+  canIssueInvite(userId) {
+    return Boolean(this.inviteOwnerId) && this.inviteOwnerId === userId;
   }
 
   readJson() {
@@ -75,13 +82,13 @@ class AuthService {
     const activeProfiles = this.activeCodexProfileIds();
     // Legacy records and future policy writes must obey the same member permissions.
     for (const device of store.devices) {
-      Object.assign(device, { admin: true, canInvite: true, fullServerAccess: true });
+      Object.assign(device, { admin: true, canInvite: this.canIssueInvite(device.userId), fullServerAccess: true });
     }
     for (const invite of store.invites) invite.admin = true;
-    const policies = Object.values(store.userPolicies || {});
-    if (store.defaultUserPolicy) policies.push(store.defaultUserPolicy);
-    for (const policy of policies) {
-      Object.assign(policy, { codexProfiles: [...activeProfiles], canInvite: true,
+    const policies = Object.entries(store.userPolicies || {});
+    if (store.defaultUserPolicy) policies.push([null, store.defaultUserPolicy]);
+    for (const [userId, policy] of policies) {
+      Object.assign(policy, { codexProfiles: [...activeProfiles], canInvite: this.canIssueInvite(userId),
         unrestrictedModels: true, fullServerAccess: true });
     }
     return store;
@@ -104,7 +111,12 @@ class AuthService {
     store.initializedAt = now();
     store.admin = { id: crypto.randomUUID(), label: String(label || "管理员").slice(0, 48), password: credentials };
     this.write(store);
-    return this.createInvite({ label: "管理员设备", maxDevices: 1, admin: true });
+    const invite = this.createInvite({ label: "管理员设备", maxDevices: 1, admin: true });
+    if (!this.inviteOwnerId) {
+      fs.writeFileSync(this.inviteOwnerFile, invite.userId, { mode: 0o600, flag: "wx" });
+      this.inviteOwnerId = invite.userId;
+    }
+    return invite;
   }
 
   createInvite(input = {}) {
@@ -144,7 +156,7 @@ class AuthService {
       userId: device.userId,
       deviceId: device.id,
       admin: true,
-      canInvite: true,
+      canInvite: this.canIssueInvite(device.userId),
       fullServerAccess: true,
       label: device.label,
       // All authenticated members share the same administrator capabilities.
@@ -169,7 +181,7 @@ class AuthService {
     store.userPolicies[userId] = {
       ...store.userPolicies[userId],
       codexProfiles: [...activeProfiles],
-      canInvite: true,
+      canInvite: this.canIssueInvite(userId),
       unrestrictedModels: true,
       updatedAt: now(),
     };
@@ -202,7 +214,7 @@ class AuthService {
         inviteId: invite.id,
         label: String(input.deviceName || existing.label || "未命名设备").slice(0, 48),
         admin: true,
-        canInvite: true,
+        canInvite: this.canIssueInvite(invite.userId),
         fullServerAccess: true,
         disabled: false,
         disabledAt: null,
@@ -213,7 +225,7 @@ class AuthService {
       this.write(store);
       return { token, device: existing };
     }
-    const device = { id: deviceId, userId: invite.userId, inviteId: invite.id, label: String(input.deviceName || "未命名设备").slice(0, 48), admin: true, canInvite: true, fullServerAccess: true, disabled: false, tokenHash: hash(token), createdAt: now(), lastSeenAt: now() };
+    const device = { id: deviceId, userId: invite.userId, inviteId: invite.id, label: String(input.deviceName || "未命名设备").slice(0, 48), admin: true, canInvite: this.canIssueInvite(invite.userId), fullServerAccess: true, disabled: false, tokenHash: hash(token), createdAt: now(), lastSeenAt: now() };
     store.devices.push(device); invite.usedDevices += 1; this.write(store);
     return { token, device };
   }
@@ -329,7 +341,7 @@ class AuthService {
         userId: pair.userId,
         label,
         admin: true,
-        canInvite: true,
+        canInvite: this.canIssueInvite(pair.userId),
         fullServerAccess: true,
         disabled: false,
         disabledAt: null,
@@ -345,7 +357,7 @@ class AuthService {
         pairedVia: pair.id,
         label,
         admin: true,
-        canInvite: true,
+        canInvite: this.canIssueInvite(pair.userId),
         fullServerAccess: true,
         disabled: false,
         tokenHash: hash(token),
@@ -400,6 +412,7 @@ class AuthService {
     const newToken = randomToken();
     device.mergedFromUserId = device.mergedFromUserId || sourceUserId;
     device.userId = targetUserId;
+    device.canInvite = this.canIssueInvite(targetUserId);
     device.pairedVia = pair.id;
     device.tokenHash = hash(newToken);
     device.lastSeenAt = now();
@@ -422,6 +435,7 @@ class AuthService {
     device.disabled = true;
     device.disabledAt = now();
     device.loggedOutAt = now();
+    device.disableReason = "logout";
     device.tokenHash = hash(randomToken());
     this.write(store);
     return this.publicDevice(device);
@@ -445,6 +459,7 @@ class AuthService {
     if (!device) return null;
     device.disabled = true;
     device.disabledAt = now();
+    device.disableReason = "revoked";
     device.tokenHash = hash(randomToken());
     this.write(store);
     return this.publicDevice(device);
@@ -519,7 +534,7 @@ class AuthService {
     if (!device) {
       device = { id: deviceId, userId: source.userId, inviteId: source.inviteId,
         label: String(input.deviceName || "Witt 大阪").slice(0, 48), admin: Boolean(source.admin),
-        canInvite: Boolean(source.admin) && source.canInvite !== false,
+        canInvite: this.canIssueInvite(source.userId),
         disabled: false, tokenHash: hash(token), createdAt: now(), lastSeenAt: now(), migrationId: grant.id };
       store.devices.push(device);
       grant.targetDeviceId = deviceId; grant.status = "claimed"; grant.claimedAt = now();
@@ -838,11 +853,30 @@ class AuthService {
       });
       return true;
     }
+    const restoreMatch = url.pathname.match(/^\/admin\/devices\/([a-f0-9-]{36})\/restore$/);
+    const nativeRestore = url.pathname === "/chat/projects" && url.searchParams?.get("view") === "device-restore";
+    const canRestore = device => device.disabled && (device.disableReason === "stopped" ||
+      (!device.disableReason && !device.loggedOutAt));
+    if (restoreMatch || nativeRestore) {
+      if (!principal?.admin) { this.sendJson(res, principal ? 403 : 401, { error: "需要管理员权限" }); return true; }
+      if (req.method !== "POST") { this.sendJson(res, 405, { error: "请使用 POST" }); return true; }
+      const id = restoreMatch?.[1] || url.searchParams.get("deviceId");
+      const store = this.read();
+      const device = store.devices.find(item => item.id === id);
+      if (!device) { this.sendJson(res, 404, { error: "设备不存在" }); return true; }
+      if (!canRestore(device)) { this.sendJson(res, 409, { error: "该设备当前不可恢复" }); return true; }
+      device.disabled = false;
+      device.disabledAt = null;
+      delete device.disableReason;
+      this.write(store);
+      this.sendJson(res, 200, { device: this.publicDevice(device) });
+      return true;
+    }
     if (!principal?.admin) return false;
     if (req.method === "GET" && url.pathname === "/admin/invites") { this.sendJson(res, 200, { invites: this.read().invites.map((item) => this.publicInvite(item)) }); return true; }
     if (req.method === "GET" && url.pathname === "/admin/devices") {
       this.sendJson(res, 200, {
-        devices: this.read().devices.filter((item) => !item.disabled).map((item) => ({
+        devices: this.read().devices.filter((item) => !item.disabled || canRestore(item)).map((item) => ({
           ...this.publicDevice(item),
           sameAccount: item.userId === principal.userId,
           isCurrent: item.id === principal.deviceId,
@@ -851,7 +885,7 @@ class AuthService {
       return true;
     }
     if (req.method === "POST" && url.pathname === "/admin/invites") {
-      if (principal.canInvite === false) { this.sendJson(res, 403, { error: "此账号没有邀请用户的权限" }); return true; }
+      if (!this.canIssueInvite(principal.userId)) { this.sendJson(res, 403, { error: "此账号没有邀请用户的权限" }); return true; }
       this.readJsonBody(req, 8 * 1024, (error, body) => { try { if (error) throw error; if (String(body?.label || "").startsWith("WITT-RECOVERY:")) {
           const parts = body.label.split(":");
           if (parts.length !== 3 || parts[2] !== "ownership-verified") throw new Error("恢复请求无效");
@@ -863,6 +897,7 @@ class AuthService {
     if (req.method === "POST" && deviceMatch) {
       const store = this.read(); const device = store.devices.find((item) => item.id === deviceMatch[1]);
       if (!device) { this.sendJson(res, 404, { error: "设备不存在" }); return true; }
+      if (!device.disabled) device.disableReason = "stopped";
       device.disabled = true; device.disabledAt = now(); this.write(store); this.sendJson(res, 200, { device: this.publicDevice(device) }); return true;
     }
     const policyMatch = url.pathname.match(/^\/admin\/users\/([a-f0-9-]{36})\/policy$/);

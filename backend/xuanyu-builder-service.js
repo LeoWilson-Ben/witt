@@ -79,20 +79,38 @@ if (state.status === "building" && !state.githubRunId) {
   state.buildProgress = { percent: 100, stage: "服务已就绪，等待新提交" };
 }
 
+function extractLatestBuildLog(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return "";
+  const lines = text.split(/\r?\n/);
+  let startIdx = -1;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if (/=== 开始\s+.*构建/.test(lines[i])) {
+      startIdx = i;
+      break;
+    }
+  }
+  const kept = startIdx >= 0 ? lines.slice(startIdx).join("\n") : text;
+  return kept.slice(-120000);
+}
+
 let buildLog = "";
 try {
-  buildLog = fs.readFileSync(LOG_FILE, "utf8").slice(-120000);
+  const rawLog = fs.readFileSync(LOG_FILE, "utf8");
+  buildLog = extractLatestBuildLog(rawLog);
+  if (buildLog && buildLog !== rawLog.trim()) {
+    fs.writeFileSync(LOG_FILE, buildLog + "\n", { mode: 0o600 });
+  }
 } catch {
-  buildLog = [
-    "[2026-11-06T12:50:22Z] 检测到 GitHub 仓库 LeoWilson-Ben/Flutter-app 新提交 aaf4e4b6",
-    "[2026-11-06T12:50:24Z] 正在启动美国俄勒冈构建机 i-013abbfb294833a94 (35.84.98.222)...",
-    "[2026-11-06T12:50:55Z] 构建机已从 GitHub (git@github.com:LeoWilson-Ben/Flutter-app.git) 拉取最新提交 aaf4e4b6",
-    "[2026-11-06T12:51:04Z] 执行 flutter pub get (Flutter 3.44.6 / Dart 3.12.2)",
-    "[2026-11-06T12:51:18Z] 执行 flutter build apk --release --dart-define=APP_DISTRIBUTION_CHANNEL=official_apk",
-    "[2026-11-06T13:12:48Z] ✓ Built build/app/outputs/flutter-apk/app-release.apk (160.2MB)",
-    "[2026-11-06T13:13:00Z] 产物已回传至大阪服务器并完成保留策略清理（保留最新 2 个版本 APK）",
-    "[2026-11-06T13:13:02Z] 已向美国俄勒冈构建机发送自动关机指令 (stopped)",
-  ].join("\n");
+  buildLog = "";
+}
+
+function resetLog(line) {
+  const stamped = `[${new Date().toISOString()}] ${line}`;
+  buildLog = stamped;
+  try {
+    fs.writeFileSync(LOG_FILE, buildLog + "\n", { mode: 0o600 });
+  } catch {}
 }
 
 function appendLog(line) {
@@ -515,7 +533,9 @@ async function runAndroidBuild(targetCommit, targetMessage, triggerReason = "手
       lastAttemptedCommit: targetCommit, githubStage: "queued",
       buildProgress: { percent: 5, stage: "正在提交 GitHub Actions 构建任务…" } });
     saveState();
-    appendLog(`=== ${resume ? "恢复跟踪" : "开始"} GitHub Actions Android 构建 (${targetCommit.slice(0, 8)}) · ${triggerReason} ===`);
+    const startHeader = `=== ${resume ? "恢复跟踪" : "开始"} GitHub Actions Android 构建 (${targetCommit.slice(0, 8)}) · ${triggerReason} ===`;
+    if (resume) appendLog(startHeader);
+    else resetLog(startHeader);
     try {
       if (!resume) {
         const dispatched = await githubBuilder.dispatch(targetCommit, requestId);

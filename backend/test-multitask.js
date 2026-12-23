@@ -110,3 +110,16 @@ test('default GPT and Gemini chats can overlap while explicit projects remain pr
  b.accessMode='danger-full-access';b.workDir=path.join(service.codexWorkDir,'unrelated');
  assert.equal(service.workspace.conflict(b),null);
 });
+
+test('GPT Fast applies only to the requested turn and preserves reasoning', async t => {
+ const {service, calls, request} = fixture(t);
+ for (const fastMode of [true, false]) {
+   const conversation = service.createConversation("Fast", "gpt-6.1-sol", "high");
+   const result = request("POST", `conversations/${conversation.id}/messages`, {text: "test", fastMode});
+   assert.equal(result.status, 202);
+   await tick(); await tick();
+   const turn = calls.filter(call => call.method === "turn/start").at(-1);
+   assert.equal(turn.args.serviceTierForTurn, fastMode ? "priority" : undefined);
+   assert.equal(turn.args.effort, "high");
+ }
+});

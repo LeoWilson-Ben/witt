@@ -15,7 +15,7 @@ public final class TaskNotificationService extends Service {
         startForeground(TaskNotificationMonitor.FOREGROUND,new Notification.Builder(this,"witt_task_monitor").setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("Witt 任务进行中").setContentText("任务完成或等待确认时提醒你").setContentIntent(open).setOngoing(true).build());
         executor=Executors.newSingleThreadScheduledExecutor();executor.scheduleWithFixedDelay(()->{
             try{boolean active=TaskNotificationMonitor.poll(this);failures=0;if(!active)stopSelf();}catch(Exception ignored){if(++failures>=20)stopSelf();}
-        },0,15,TimeUnit.SECONDS);
+        },0,20,TimeUnit.SECONDS);
     }
     @Override public int onStartCommand(Intent intent,int flags,int startId){return START_NOT_STICKY;}
     @Override public android.os.IBinder onBind(Intent intent){return null;}

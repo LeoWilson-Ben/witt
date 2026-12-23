@@ -167,7 +167,7 @@ class CodexAccountService {
 
   async startLogin(res, profileId) {
     const profile = this.profile(profileId);
-    if (!profile || profile.id === "default") {
+    if (!profile) {
       this.sendJson(res, 404, { error: "Codex 账号配置不存在" });
       return;
     }
@@ -210,7 +210,7 @@ class CodexAccountService {
       client.close();
       this.cleanupEmptyDynamicProfile(profile.id);
       this.sendJson(res, 502, {
-        error: `无法启动子账号登录：${String(error.message || error).slice(0, 160)}`,
+        error: `无法启动账号登录：${String(error.message || error).slice(0, 160)}`,
       });
     }
   }

@@ -126,17 +126,22 @@
   let maxConcurrentTasks = 3;
   function scheduleSummaryRefresh() {
     clearTimeout(summaryTimer);
+    summaryTimer = 0;
     if (!state.authenticated || !state.appVisible) return;
     const hasTasks = state.conversations.some((item) => item.busy);
+    const hasBackgroundTasks = state.conversations.some((item) => item.busy && item.id !== state.activeId);
     const browsing = $("#drawer").classList.contains("open") || !$("#taskOverviewSheet")?.hidden;
     if (!hasTasks && !browsing) return;
+    const intervalMs = browsing
+      ? (hasTasks ? 8000 : 20000)
+      : (hasBackgroundTasks ? 10000 : 25000);
     summaryTimer = setTimeout(() => {
       if (summaryRefreshPending && Date.now() - summaryRefreshAt < 15000) { scheduleSummaryRefresh(); return; }
       summaryRefreshPending = true;
       summaryRefreshAt = Date.now();
       bridge()?.requestConversations?.();
       scheduleSummaryRefresh();
-    }, hasTasks ? 5000 : 15000);
+    }, intervalMs);
   }
 
   let draftSaveTimer;
@@ -752,17 +757,73 @@
     });
   }
 
+  let persistListTimer = 0;
+  let persistConvTimer = 0;
+  let persistConvPending = null;
+
   function persistConversationList() {
+    if (persistListTimer) { clearTimeout(persistListTimer); persistListTimer = 0; }
     cacheRecord("list", state.conversations);
   }
 
+  function schedulePersistConversationList() {
+    if (persistListTimer) return;
+    persistListTimer = setTimeout(() => {
+      persistListTimer = 0;
+      cacheRecord("list", state.conversations);
+    }, 1500);
+  }
+
+  // Only keep the latest turn of a few recently visited threads in this tab.
+  const recentTurns = new Map();
+  let verifiedConversationIds = new Set();
+  let openingThread = null;
+  function latestVisibleTurn(conversation) {
+    const messages = conversation.messages || [];
+    const start = Math.max(0, messages.findLastIndex(m => m.role === "user" && !m.steeredInto));
+    const messageOffset = (conversation.messageOffset || 0) + start;
+    return { ...conversation, messages: messages.slice(start), messageOffset,
+      hasMore: messageOffset > 0, historyBefore: messages[start]?.createdAt || conversation.historyBefore };
+  }
+
+  function rememberTurn(conversation) {
+    if (!state.browser || !conversation?.id || !verifiedConversationIds.has(conversation.id)) return;
+    recentTurns.delete(conversation.id);
+    recentTurns.set(conversation.id, latestVisibleTurn(conversation));
+    if (recentTurns.size > 6) recentTurns.delete(recentTurns.keys().next().value);
+  }
+
+  function resetSwitchCache() {
+    openingThread = null;
+    verifiedConversationIds.clear();
+    recentTurns.clear();
+    state.active = null;
+  }
+
   function persistConversation(conversation = state.active) {
+    if (persistConvTimer) { clearTimeout(persistConvTimer); persistConvTimer = 0; }
+    persistConvPending = null;
     if (conversation?.id) {
-      const messages = conversation.messages || [];
-      const start = Math.max(0, messages.findLastIndex((m) => m.role === "user" && !m.steeredInto));
-      cacheRecord(`conversation-tail:${conversation.id}`, { ...conversation,
-        messages: messages.slice(start), messageOffset: (conversation.messageOffset || 0) + start });
+      cacheRecord(`conversation-tail:${conversation.id}`, latestVisibleTurn(conversation));
     }
+  }
+
+  function schedulePersistConversation(conversation = state.active) {
+    if (!conversation?.id) return;
+    persistConvPending = conversation;
+    if (persistConvTimer) return;
+    persistConvTimer = setTimeout(() => {
+      persistConvTimer = 0;
+      const target = persistConvPending;
+      persistConvPending = null;
+      if (target) persistConversation(target);
+    }, 1500);
+  }
+
+  function loadConversationList() {
+    // A stalled IndexedDB open must never hold up the network or replace newer data.
+    hydrateConversationCache().catch(() => {});
+    bridge()?.requestConversations?.();
   }
 
   async function hydrateConversationCache() {
@@ -771,6 +832,7 @@
     if (!/^[a-f0-9]{24,64}$/.test(scope)) return;
     state.cacheScope = scope;
     const cachedList = await readCachedRecord("list");
+    if (state.cacheHydrated || scope !== state.cacheScope || !state.authenticated) return;
     if (Array.isArray(cachedList)) {
       state.conversations = cachedList;
       renderConversations();
@@ -1410,6 +1472,15 @@
     return providerIcons[modelBrandKey(modelId)] || providerIcons.openai;
   }
 
+  function fastModeKey() {
+    return `witt_fast_mode:${state.cacheScope || "device"}:${state.codexProfile || "default"}`;
+  }
+
+  function supportsFastMode(modelId) {
+    return state.fastModeTransport && profileProvider(state.codexProfile) === "gpt" &&
+      state.capabilities?.models?.some(model => model.id === modelId && model.supportsFast);
+  }
+
   function renderQuickModelPicker() {
     const menu = $("#quickModelMenu");
     if (!menu) return;
@@ -1417,6 +1488,9 @@
       ? state.capabilities.models
       : Object.keys(modelNames).map((id) => ({ id, displayName: modelNames[id] }));
     const selectedModel = state.draftModel || state.model;
+    const fastButton = $("#codexFastMode");
+    fastButton.hidden = !supportsFastMode(selectedModel);
+    fastButton.setAttribute("aria-checked", String(!fastButton.hidden && localStorage.getItem(fastModeKey()) === "1"));
     const selectedReasoning = state.draftReasoning || state.reasoning;
     
     // 1. 顶栏中间部分：大字档位 + 模型名（100% 对齐图一：大字【中】 + 【GPT-6.2 Sol >】）
@@ -1785,21 +1859,11 @@
       .filter(Boolean);
     const duration = (item) => Math.max(0, Number(item?.windowDurationMins || 0));
     const pro = isProPlan(rate);
-    const fiveHour = pro ? null : windows.find((item) => duration(item) >= 240 && duration(item) <= 360)
-      || (rate.primary && duration(rate.primary) < 24 * 60 ? rate.primary : null);
+    const fiveHour = windows.find((item) => duration(item) >= 240 && duration(item) <= 360)
+      || (!pro && rate.primary && !duration(rate.primary) ? rate.primary : null);
     const weekly = windows.find((item) => duration(item) >= 6 * 24 * 60 && duration(item) <= 8 * 24 * 60)
-      || (rate.secondary && rate.secondary !== fiveHour ? rate.secondary : null);
+      || (rate.secondary && !duration(rate.secondary) && rate.secondary !== fiveHour ? rate.secondary : null);
     return { fiveHour, weekly, pro };
-  }
-
-  function rateLimitUsed(item) {
-    return item ? Math.max(0, Math.min(100, Math.round(Number(item.usedPercent || 0)))) : null;
-  }
-
-  function rateLimitResetAt(item) {
-    return item?.resetsAt ? new Date(item.resetsAt * 1000).toLocaleString("zh-CN", {
-      month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
-    }) : "暂未提供";
   }
 
   function validCapacityPercent(value) {
@@ -2346,121 +2410,64 @@
     $("#projectSheet").setAttribute("aria-hidden", "true");
   }
 
+  function quotaWindowRow(label, percent, resetsAt, amount = null) {
+    const hasPercent = Number.isFinite(percent);
+    const date = resetsAt ? new Date(resetsAt) : null;
+    const resetTime = date && Number.isFinite(date.getTime()) ? date.toLocaleString("zh-CN", {
+      month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
+    }) : "";
+    const value = hasPercent ? `${percent}%` : Number.isFinite(amount) ? amount : "—";
+    return `<section class="quota-window">
+      <div class="quota-line"><span>${label}</span><strong>${value}</strong></div>
+      ${hasPercent ? `<progress aria-label="${label}剩余" max="100" value="${percent}"></progress>` : ""}
+      ${resetTime ? `<div class="quota-caption">${escapeHtml(resetTime)} 重置</div>` : ""}
+    </section>`;
+  }
+
   function renderUsage() {
+    const content = $("#usageContent");
     const payload = state.usage;
     if (!payload) {
-      $("#usageContent").innerHTML = `<div class="usage-loading"><i></i><span>正在读取账号额度</span></div>`;
+      content.innerHTML = '<p class="quota-empty" role="status">正在读取额度…</p>';
       return;
     }
+    const empty = '<p class="quota-empty">暂无周额度或五小时额度数据</p>';
     if (payload.provider) {
       const quota = payload.quota || {};
-      const label = isAntigravityProfile(payload.provider) ? "Gemini" : "Claude";
-      const groups = quota.available ? (quota.groups || []) : [];
-      const reset = value => value && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString("zh-CN", {month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"}) : "官方暂未提供";
+      const groups = (quota.available ? quota.groups || [] : []).map(group => ({
+        ...group, buckets: (group.buckets || []).filter(b => !b.disabled && ["weekly", "5h"].includes(b.window)),
+      })).filter(group => group.buckets.length);
       const family = /argon/i.test(state.model || "") ? "argon" : /^gemini:(claude|gpt)-/.test(state.model || "") ? "third-party" : "gemini";
-      const found = groups.findIndex(group => group.family === family);
-      const activeGroup = found < 0 ? 0 : found;
-      $("#usageContent").innerHTML = groups.length ? groups.map((group, index) => `<details class="provider-quota-group" ${index === activeGroup ? "open" : ""}><summary>${escapeHtml(group.name)}</summary>${(group.buckets || []).map(bucket => {
-        const p = bucket.remainingPercent;
-        const known = typeof p === "number" && Number.isFinite(p);
-        const title = bucket.window === "weekly" ? "本周额度" : bucket.window === "5h" ? "五小时额度" : bucket.name;
-        return `<div class="provider-quota-bucket"><div><span>${escapeHtml(title)}</span><strong>${bucket.disabled ? "未启用" : known ? `剩余 ${p}%` : bucket.remainingAmount !== null && bucket.remainingAmount !== undefined ? `剩余 ${escapeHtml(bucket.remainingAmount)}` : "暂未提供"}</strong></div>${known && !bucket.disabled ? `<i class="provider-quota-track" role="progressbar" aria-label="${escapeHtml(title)}剩余额度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${p}"><b style="width:${p}%"></b></i>` : ""}<small>重置时间：${escapeHtml(reset(bucket.resetsAt))}</small></div>`;
-      }).join("")}</details>`).join("") + `<p class="quota-source-note">${label} 官方额度 · 更新于 ${escapeHtml(quota.checkedAt ? new Date(quota.checkedAt).toLocaleTimeString("zh-CN") : "刚刚")}<br>不同额度池独立计算，具体模型资格以官方返回为准。</p>` : `<div class="quota-unavailable"><strong>暂时无法读取${label}额度</strong><p>${escapeHtml(quota.message || "官方尚未提供额度数据，请稍后刷新。")}</p></div>`;
+      const selected = Math.max(0, groups.findIndex(group => group.family === family));
+      content.innerHTML = groups.map((group, index) => {
+        const rows = ["weekly", "5h"].flatMap(window => group.buckets.filter(b => b.window === window)
+          .map(b => quotaWindowRow(window === "weekly" ? "周额度" : "五小时额度", b.remainingPercent, b.resetsAt, b.remainingAmount))).join("");
+        return groups.length === 1 ? rows : `<details class="quota-pool" ${index === selected ? "open" : ""}><summary>${escapeHtml(group.name)}</summary>${rows}</details>`;
+      }).join("") || (quota.message ? `<p class="quota-empty">${escapeHtml(quota.message)}</p>` : empty);
       return;
     }
-    const summary = payload.summary || {};
     const rate = payload.rateLimits || {};
-    const { fiveHour, weekly, pro } = rateLimitWindows(rate);
-    const resetCredits = Math.max(0, Number(rate.resetCredits || 0));
-    const renderRateLimit = (label, item, colorful = false) => {
-      const used = rateLimitUsed(item);
+    const { weekly, fiveHour } = rateLimitWindows(rate);
+    const rows = [];
+    let low = false;
+    for (const [label, item] of [["周额度", weekly], ["五小时额度", fiveHour]]) {
+      if (!item) continue;
+      const used = validCapacityPercent(item.usedPercent);
       const remaining = used === null ? null : 100 - used;
-      return item ? `<section class="weekly-quota-summary${colorful ? " pro-quota-summary" : ""}"><div><small>${label} · 已用 ${used}%</small><strong>剩余 ${remaining}%</strong></div><span>下次重置：${rateLimitResetAt(item)}</span><i role="progressbar" aria-label="剩余额度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${remaining}"><b style="width:${remaining}%"></b></i></section>` : "";
-    };
-    const rateLimitSummary = [
-      pro ? "" : renderRateLimit("五小时额度", fiveHour),
-      renderRateLimit(pro ? "Pro 本周额度" : "本周额度", weekly, pro),
-    ]
-      .filter(Boolean).join("");
-    const otherGptAccounts = (state.codexAccounts || []).filter((a) =>
-      a.id !== state.codexProfile && profileProvider(a.id) === "gpt" && a.authenticated
-    );
-    const fiveHourRem = rateLimitUsed(fiveHour) === null ? null : 100 - rateLimitUsed(fiveHour);
-    const weeklyRem = rateLimitUsed(weekly) === null ? null : 100 - rateLimitUsed(weekly);
-    const gptLowQuota = (fiveHourRem !== null && fiveHourRem <= 20) || (weeklyRem !== null && weeklyRem <= 20);
-    const switchRow = (gptLowQuota || otherGptAccounts.length > 0) ? `
-        <div class="quota-action-row quota-switch-row">
-          <div><b>${gptLowQuota ? "当前账号额度不足" : "切换 GPT 账号"}</b><small>${otherGptAccounts.length ? `可一键切换到其他已登录的 GPT 账号（共 ${otherGptAccounts.length + 1} 个）` : "登录备用 GPT 账号以便额度不足时随时切换"}</small></div>
-          <div class="quota-switch-buttons">
-            ${otherGptAccounts.map((acc) => `<button type="button" class="quota-switch-btn" data-quota-switch="${escapeHtml(acc.id)}">切到 ${escapeHtml(acc.label || acc.id)}</button>`).join("")}
-            ${state.admin ? `<button type="button" class="quota-switch-btn secondary" data-quota-add-gpt>+ 登录新账号</button>` : ""}
-          </div>
-        </div>` : "";
-    const actionCard = `
-      <section class="quota-actions quota-compact">
-        ${rateLimitSummary ? `<div class="rate-limit-summaries">${rateLimitSummary}</div>` : ""}
-        ${switchRow}
-        <div class="quota-action-row">
-          <div><b>重置额度窗口</b><small>${resetCredits ? `可用 ${resetCredits} 次 · ${pro ? "重置本周额度" : "重置当前额度窗口"}` : "当前没有可用的重置次数"}</small></div>
-          ${resetCredits ? `<button class="quota-reset glow-reset" data-reset-rate-limit><i></i><span>确认重置</span><em>✦</em></button>` : `<button class="quota-reset" disabled>无可用重置次数</button>`}
-        </div>
-      </section>`;
-    const buckets = new Map((payload.dailyUsageBuckets || [])
-      .map((bucket) => [bucket.startDate, Math.max(0, Number(bucket.tokens || 0))]));
-    const peak = Math.max(1, ...buckets.values());
-    const today = new Date();
-    today.setHours(12, 0, 0, 0);
-    const mondayOffset = (today.getDay() + 6) % 7;
-    const currentMonday = new Date(today);
-    currentMonday.setDate(today.getDate() - mondayOffset);
-    let recentTokens = 0;
-    let recentActiveDays = 0;
-    for (let offset = 0; offset < 7; offset += 1) {
-      const date = new Date(today);
-      date.setDate(today.getDate() - offset);
-      const key = [date.getFullYear(), String(date.getMonth() + 1).padStart(2, "0"), String(date.getDate()).padStart(2, "0")].join("-");
-      const tokens = buckets.get(key) || 0;
-      recentTokens += tokens;
-      if (tokens > 0) recentActiveDays += 1;
+      if (remaining !== null && remaining <= 20) low = true;
+      rows.push(quotaWindowRow(label, remaining, item.resetsAt * 1000));
     }
-    const recentActivity = Math.round(recentActiveDays / 7 * 100);
-    const start = new Date(currentMonday);
-    start.setDate(currentMonday.getDate() - (15 * 7));
-    const weeks = [];
-    for (let week = 0; week < 16; week += 1) {
-      const days = [];
-      for (let day = 0; day < 7; day += 1) {
-        const date = new Date(start);
-        date.setDate(start.getDate() + week * 7 + day);
-        const key = [
-          date.getFullYear(),
-          String(date.getMonth() + 1).padStart(2, "0"),
-          String(date.getDate()).padStart(2, "0"),
-        ].join("-");
-        const tokens = buckets.get(key) || 0;
-        const level = tokens ? Math.max(1, Math.min(4, Math.ceil(tokens / peak * 4))) : 0;
-        const future = date > today;
-        days.push(`<button class="usage-day level-${future ? 0 : level}" data-usage-date="${key}" data-usage-tokens="${tokens}" ${future ? "disabled" : ""} aria-label="${key} ${tokens} tokens"></button>`);
-      }
-      weeks.push(`<span class="usage-week">${days.join("")}</span>`);
-    }
-    $("#usageContent").innerHTML = `
-      ${actionCard}
-      <details class="quota-history"><summary>查看用量记录</summary>
-      <section class="usage-stats">
-        <article class="usage-stat lifetime"><i>Σ</i><small>累计 Token</small><strong>${formatTokens(summary.lifetimeTokens)}</strong></article>
-        <article class="usage-stat streak"><i>↗</i><small>连续使用</small><strong>${Number(summary.currentStreakDays || 0)}<em> 天</em></strong></article>
-        <article class="usage-stat peak"><i>◆</i><small>单日峰值</small><strong>${formatTokens(summary.peakDailyTokens)}</strong></article>
-      </section>
-      <section class="usage-card">
-        <header><div><strong>每日使用</strong><small>最近 16 周</small></div><span>${Number(summary.longestStreakDays || 0)} 天最长连续</span></header>
-        <div class="usage-board">
-          <div class="usage-weekdays"><span>一</span><span>三</span><span>五</span><span>日</span></div>
-          <div class="usage-grid">${weeks.join("")}</div>
-          <aside class="usage-insight"><i style="--activity:${recentActivity}%"><b>${recentActiveDays}<small>/7</small></b></i><span><small>近 7 天</small><strong>${formatTokens(recentTokens)}</strong><em>${recentActiveDays ? `${recentActiveDays} 天有记录` : "等待首次使用"}</em></span></aside>
-        </div>
-        <footer><span>每天完成一点，就会在这里留下颜色</span><div>少<i class="level-0"></i><i class="level-1"></i><i class="level-2"></i><i class="level-3"></i><i class="level-4"></i>多</div></footer>
-      </section></details>`;
+    const credits = rate.resetCredits;
+    const reset = Number.isInteger(credits) && credits >= 0 ? `<div class="quota-credit">
+      <span>重置机会</span><strong>${credits} 次</strong>
+      ${credits > 0 ? '<button type="button" data-reset-rate-limit>重置额度</button>' : ""}
+    </div>` : "";
+    const switches = low ? (state.codexAccounts || [])
+      .filter(a => a.authenticated && a.id !== state.codexProfile && profileProvider(a.id) === "gpt")
+      .map(a => `<button type="button" data-quota-switch="${escapeHtml(a.id)}">切到 ${escapeHtml(a.label || a.id)}</button>`) : [];
+    if (low && state.admin && !switches.length) switches.push('<button type="button" data-quota-add-gpt>登录新账号</button>');
+    content.innerHTML = (rows.join("") || empty) + reset + (switches.length
+      ? `<div class="quota-alternates"><span>当前额度不足</span>${switches.join("")}</div>` : "");
   }
 
   function openProfile() {
@@ -2604,7 +2611,7 @@
   function renderAdminDevices(devices = []) {
     adminDevices = devices.filter((device) => !device.hiddenFromList);
     $("#deviceList").innerHTML = adminDevices.length ? adminDevices.map((device) => `
-      <article class="device-row" data-device-id="${escapeHtml(device.id)}"><span>⌁</span><div class="device-info"><strong>${escapeHtml(device.label || "未命名设备")}</strong><small>${device.disabled ? "已停止访问" : `最近活跃：${formatDate(device.lastSeenAt || device.createdAt)}`}</small><small class="device-note" ${device.note ? "" : "hidden"}>${escapeHtml(device.note || "")}</small></div><div class="device-actions"><button type="button" class="device-note-toggle" data-edit-device-note="${escapeHtml(device.id)}">${device.note ? "编辑备注" : "备注"}</button>${device.disabled ? "" : `<button type="button" data-disable-device="${escapeHtml(device.id)}">停止</button>`}</div><form class="device-note-editor" data-device-note-form="${escapeHtml(device.id)}" hidden><label>设备备注（最多 200 字符）<textarea maxlength="200" rows="3" placeholder="例如：我的手机、家里的平板" aria-label="设备备注">${escapeHtml(device.note || "")}</textarea></label><div class="device-note-form-actions"><small class="device-note-hint" role="status"></small><button type="button" data-cancel-device-note="${escapeHtml(device.id)}">取消</button><button type="submit">保存备注</button></div></form></article>`).join("")
+      <article class="device-row" data-device-id="${escapeHtml(device.id)}"><span>⌁</span><div class="device-info"><strong>${escapeHtml(device.label || "未命名设备")}</strong><small>${device.disabled ? "已停止访问" : `最近活跃：${formatDate(device.lastSeenAt || device.createdAt)}`}</small><small class="device-note" ${device.note ? "" : "hidden"}>${escapeHtml(device.note || "")}</small></div><div class="device-actions"><button type="button" class="device-note-toggle" data-edit-device-note="${escapeHtml(device.id)}">${device.note ? "编辑备注" : "备注"}</button>${device.disabled ? `<button type="button" data-restore-device="${escapeHtml(device.id)}">恢复访问</button>` : `<button type="button" data-disable-device="${escapeHtml(device.id)}">停止</button>`}</div><form class="device-note-editor" data-device-note-form="${escapeHtml(device.id)}" hidden><label>设备备注（最多 200 字符）<textarea maxlength="200" rows="3" placeholder="例如：我的手机、家里的平板" aria-label="设备备注">${escapeHtml(device.note || "")}</textarea></label><div class="device-note-form-actions"><small class="device-note-hint" role="status"></small><button type="button" data-cancel-device-note="${escapeHtml(device.id)}">取消</button><button type="submit">保存备注</button></div></form></article>`).join("")
       : `<small>还没有已激活的设备。</small>`;
   }
 
@@ -3164,11 +3171,9 @@
       const isActiveSeat = state.codexProfile === account.id;
       const detail=account.readError || (signedIn ? `${account.account?.email||"已登录"}${account.account?.planType ? ` · ${account.account.planType}` : ""}`
         : kind === "gemini" ? "通过官方 Antigravity CLI 登录" : kind === "claude" ? "通过官方 Claude Code 登录" : "尚未登录");
-      const canLogin = account.id !== "default" && (
-        kind === "gpt"
-          ? state.admin
-          : (state.admin || (isAntigravityProfile(account.provider) && state.allowedCodexProfiles.includes(account.id)))
-      );
+      const canLogin = kind === "gpt"
+        ? state.admin
+        : (account.id !== "default" && (state.admin || (isAntigravityProfile(account.provider) && state.allowedCodexProfiles.includes(account.id))));
       const canDelete = kind === "gpt" && account.id !== "default" && (account.deletable !== false) && state.admin;
       const loginAttr=kind === "gpt" ? `data-login-codex="${escapeHtml(account.id)}"` : `data-login-provider="${escapeHtml(account.provider)}"`;
       const qs = account.quotaSummary;
@@ -3853,7 +3858,8 @@
     const files = allFiles.filter((file) => file.live || !isImageArtifact(file.artifact));
     const imagesHtml = imageFiles.length ? `<div class="message-image-artifacts" aria-label="生成图片">${imageFiles.map((file) => {
       const artifact = file.artifact;
-      const imgUrl = artifactUrl(message.id, artifact, false);
+      const attached = (message.images || []).find((image) => image.artifactId === artifact.id);
+      const imgUrl = imageUrl(attached) || artifactUrl(message.sourceMessageId || message.id, artifact, false);
       const name = escapeHtml(artifact.name || "生成图片");
       const sizeText = formatBytes(artifact.size);
       return `<figure class="message-image-card message-artifact" data-download-key="${escapeHtml(artifactDownloadKey(state.activeId, message.id, artifact.id))}">
@@ -3868,6 +3874,19 @@
     }).join("")}</div>` : "";
     const filesHtml = files.length ? `<div class="message-artifacts" aria-label="本轮文件">${files.map((file) => {
       const artifact = file.artifact;
+      if (!file.live && /\.mp4$/i.test(artifact.name || "")) {
+        const name = escapeHtml(artifact.name);
+        const messageId = message.sourceMessageId || message.id;
+        const url = artifactUrl(messageId, artifact);
+        if (url) {
+          const caption = escapeHtml(formatBytes(artifact.size));
+          return `<figure class="message-image-card message-artifact" style="display:block;margin:0" data-download-key="${escapeHtml(artifactDownloadKey(state.activeId, messageId, artifact.id))}">
+            <button type="button" class="message-artifact-main" style="width:100%;min-height:82px;justify-content:center" data-play-mp4="${escapeHtml(url)}" data-conversation="${escapeHtml(state.activeId)}" data-message="${escapeHtml(messageId)}" data-file="${escapeHtml(artifact.id)}" aria-label="播放 ${name}">▶ 播放视频</button>
+            <figcaption class="message-image-bar"><span class="message-image-meta"><strong>${name}</strong><small data-download-caption data-file-caption="${caption}">${caption}</small></span>
+            <button type="button" class="message-artifact-download" data-download-artifact="${escapeHtml(artifact.id)}" data-message="${escapeHtml(messageId)}" aria-label="下载 ${name}"><span>下载</span></button></figcaption>
+          </figure>`;
+        }
+      }
       const previewable = isPreviewableArtifact(artifact);
       const useVersions = previewable && versions.some((version) => version.name === artifact.name);
       const key = useVersions || file.live
@@ -3885,6 +3904,47 @@
       </article>`;
     }).join("")}</div>` : "";
     return `${imagesHtml}${filesHtml}`;
+  }
+
+  async function playMessageVideo(button) {
+    if (button.disabled) return;
+    button.disabled = true;
+    const previous = button.textContent;
+    button.textContent = "正在加载…";
+    const video = document.createElement("video");
+    video.controls = true;
+    video.playsInline = true;
+    video.preload = "none";
+    video.style.cssText = "display:block;width:100%;max-height:65vh;background:#101315";
+    video.setAttribute("aria-label", button.getAttribute("aria-label") || "视频");
+    function retry() {
+      video.remove();
+      button.hidden = false;
+      button.style.removeProperty("display");
+      button.disabled = false;
+      button.textContent = "重试播放";
+      toast("视频未能播放，可重试或下载原文件");
+    }
+    try {
+      let url = button.dataset.playMp4 + "?play=1";
+      if (window.WittNative) {
+        const convId = button.dataset.conversation;
+        const params = new URLSearchParams({view: "video", messageId: button.dataset.message, artifactId: button.dataset.file});
+        const info = await window.WittFeatures.request(`chat/conversations/${convId}/artifact-content?${params}`);
+        if (info.kind !== "video" || !/^\/vault-api\/chat\/artifact-downloads\/[A-Za-z0-9_-]+\?play=1$/.test(info.url)) throw Error();
+        url = info.url;
+      }
+      if (!button.isConnected) return;
+      button.before(video);
+      button.hidden = true;
+      button.style.display = "none";
+      button.textContent = previous;
+      video.addEventListener("error", retry, {once:true});
+      video.src = url;
+      await video.play();
+    } catch (error) {
+      if (error?.name !== "NotAllowedError" && button.isConnected && button.disabled) retry();
+    }
   }
 
   function artifactDownloadKey(conversationId, messageId, artifactId) {
@@ -4044,7 +4104,7 @@
     }
     document.body.classList.toggle("artifact-open", state.artifactOpen && Boolean(group));
     $("#artifactWorkspace").setAttribute("aria-hidden", String(!(state.artifactOpen && group)));
-    if (!group) return;
+    if (!group || !state.artifactOpen) return;
     if (state.artifactFollowLatest || state.artifactVersionIndex < 0 ||
         state.artifactVersionIndex >= group.versions.length) {
       state.artifactVersionIndex = group.versions.length - 1;
@@ -4310,9 +4370,17 @@
   }
 
   function approvalQuestionFormHtml(entry) {
-    const questions = Array.isArray(entry.approvalQuestions) ? entry.approvalQuestions : [];
+    const rawQuestions = Array.isArray(entry.approvalQuestions) ? entry.approvalQuestions : [];
+    const questions = rawQuestions.length
+      ? rawQuestions
+      : [{ id: "q-1", header: "", question: entry.reason || "请输入你的回答", options: [], allowOther: false, isMultiSelect: false }];
+    const isSingle = questions.length <= 1;
     const fields = questions.map((question, questionIndex) => {
-      const options = Array.isArray(question.options) ? question.options : [];
+      const options = (Array.isArray(question.options) ? question.options : [])
+        .map((option) => (typeof option === "string"
+          ? { label: option, description: "" }
+          : { label: String(option?.label || "").trim(), description: String(option?.description || "").trim() }))
+        .filter((option) => option.label);
       const multi = Boolean(question.isMultiSelect);
       const inputType = multi ? "checkbox" : "radio";
       const input = options.length ? `<div class="approval-choice-grid">${options.map((option, index) => `
@@ -4321,17 +4389,20 @@
         ${question.allowOther ? `<label><input type="${inputType}" name="approval-question-${questionIndex}" value="__other__"><span><b>其他</b><small>自定义输入</small></span></label>
           <div class="approval-other-wrap" hidden><input class="approval-other-input" type="text" maxlength="2000" autocomplete="off" placeholder="请输入你的回答…"></div>` : ""}</div>`
         : `<input class="approval-text-input" type="${question.isSecret ? "password" : "text"}" maxlength="2000" required autocomplete="off" placeholder="请输入你的回答…">`;
-      const headerTag = question.header ? `<legend>${escapeHtml(question.header)}${multi ? " · 可多选" : ""}</legend>` : (multi ? `<legend>可多选</legend>` : "");
-      return `<fieldset class="approval-question" data-question-id="${escapeHtml(question.id)}" data-multi="${multi ? "1" : "0"}" data-approval-slide="${questionIndex}">
+      const kickerText = question.header
+        ? `${question.header}${multi ? " · 可多选" : ""}`
+        : (multi ? "可多选" : "");
+      const headerTag = kickerText ? `<div class="approval-question-kicker">${escapeHtml(kickerText)}</div>` : "";
+      return `<div class="approval-question" role="group" data-question-id="${escapeHtml(question.id || `q-${questionIndex + 1}`)}" data-multi="${multi ? "1" : "0"}" data-approval-slide="${questionIndex}">
         ${headerTag}
-        <p>${escapeHtml(question.question || "请选择如何继续")}</p>${input}</fieldset>`;
+        <p>${escapeHtml(question.question || "请选择如何继续")}</p>${input}</div>`;
     }).join("");
     return `<form class="approval-structured-form" data-approval-input-form data-approval-id="${escapeHtml(entry.approvalId)}" novalidate>
-      <div class="approval-carousel" data-approval-carousel>${fields}</div>
+      <div class="approval-carousel" data-approval-carousel data-single="${isSingle ? "1" : "0"}">${fields}</div>
       <div class="approval-carousel-actions">
         <button type="button" class="approval-back" data-approval-back hidden aria-label="上一题">← 上一题</button>
         <div class="approval-dots" aria-hidden="true">${questions.length > 1 ? questions.map((_, index) => `<i class="${index === 0 ? "active" : ""}"></i>`).join("") : ""}</div>
-        <button type="button" class="approval-next" data-approval-next ${questions.length <= 1 ? "hidden" : ""}>下一题</button>
+        <button type="button" class="approval-next" data-approval-next ${isSingle ? "hidden" : ""}>下一题</button>
         <button type="submit" class="approval-submit" ${questions.length > 1 ? "hidden" : ""}>提交</button>
       </div>
     </form>`;
@@ -4339,14 +4410,16 @@
 
   function approvalDecisionFormHtml(entry, evidence, options) {
     return `<form class="approval-structured-form" data-approval-decision-form data-approval-id="${escapeHtml(entry.approvalId)}" novalidate>
-      <fieldset class="approval-question">
-        <legend>${escapeHtml(entry.title || "操作确认")}</legend>
-        ${entry.reason ? `<p>${escapeHtml(entry.reason)}</p>` : ""}
-        ${evidence ? `<div class="approval-evidence">${evidence}</div>` : ""}
-        <div class="approval-choice-grid">${options.map((option, index) => `
-          <label><input type="radio" name="approval-decision" value="${escapeHtml(option.id)}" ${index === 0 ? "required" : ""}>
-            <span><b>${escapeHtml(option.label)}</b><small>${escapeHtml(option.description || "")}</small></span></label>`).join("")}</div>
-      </fieldset>
+      <div class="approval-carousel" data-single="1">
+        <div class="approval-question" role="group">
+          <div class="approval-question-kicker">${escapeHtml(entry.title || "操作确认")}</div>
+          ${entry.reason ? `<p>${escapeHtml(entry.reason)}</p>` : ""}
+          ${evidence ? `<div class="approval-evidence">${evidence}</div>` : ""}
+          <div class="approval-choice-grid">${options.map((option, index) => `
+            <label><input type="radio" name="approval-decision" value="${escapeHtml(option.id)}" ${index === 0 ? "required" : ""}>
+              <span><b>${escapeHtml(option.label)}</b><small>${escapeHtml(option.description || "")}</small></span></label>`).join("")}</div>
+        </div>
+      </div>
       <div class="approval-form-actions"><span></span><button type="submit">确认选择</button></div>
     </form>`;
   }
@@ -4441,14 +4514,18 @@
   }
 
   function pendingApproval() {
-    return (state.active?.messages || []).flatMap((message) => message.stream || [])
-      .findLast((entry) => entry.kind === "approval" && entry.status === "pending") || null;
+    const messages = state.active?.messages || [];
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const pending = messages[i].stream?.findLast(entry => entry.kind === "approval" && entry.status === "pending");
+      if (pending) return pending;
+    }
+    return null;
   }
 
   function renderApprovalDock() {
     const dock = $("#approvalDock");
     const panel = $("#approvalDockPanel");
-    const entry = pendingApproval();
+    const entry = openingThread?.id === state.activeId ? null : pendingApproval();
     if (!entry) {
       dock.hidden = true;
       dock.classList.remove("submitting", "minimized");
@@ -4468,6 +4545,13 @@
       const reopenLabel = entry.approvalType === "user_input" ? "有待回答的问题 · 点击继续" : "有待确认的操作 · 点击查看";
       panel.innerHTML = `<button type="button" class="approval-reopen-pill" data-approval-reopen><i aria-hidden="true"></i><span>${escapeHtml(reopenLabel)}</span></button>${approvalHtml(entry)}`;
       panel.dataset.signature = signature;
+      const form = panel.querySelector("[data-approval-input-form]");
+      const carousel = form?.querySelector("[data-approval-carousel]");
+      if (carousel) {
+        carousel.scrollLeft = 0;
+        carousel.scrollTop = 0;
+      }
+      if (form) updateApprovalPageState(form, 0);
     }
     if (isNewApproval) {
       dock.dataset.approvalId = entry.approvalId;
@@ -4497,8 +4581,8 @@
     form.querySelector(".approval-submit").hidden = index !== slides.length - 1;
     form.querySelectorAll(".approval-dots i").forEach((dot, dotIndex) =>
       dot.classList.toggle("active", dotIndex === index));
-    const page = form.closest(".approval-card")?.querySelector("[data-approval-page]");
-    if (page) page.textContent = `${index + 1} / ${slides.length}`;
+    const page = form.closest(".approval-card")?.querySelector("header [data-approval-page]");
+    if (page && page !== form) page.textContent = `${index + 1} / ${slides.length}`;
   }
 
   function setApprovalPage(form, requestedIndex, smooth = true) {
@@ -4534,6 +4618,8 @@
     return parts.join(" · ") || `处理 ${entries.length} 项操作`;
   }
 
+  // Keep the data for a disclosure, but build its DOM only when requested.
+  const renderedMessages = new WeakMap();
   function streamHtml(message, streamOverride) {
     const hasOverride = Array.isArray(streamOverride);
     const stream = hasOverride ? streamOverride
@@ -4558,9 +4644,12 @@
         const failed = actionBuffer.filter((entry) => entry.status === "failed").length;
         const groupStatus = running ? "running" : failed ? "failed" : "completed";
         const statusText = running ? "正在执行" : failed ? `${failed} 项未完成` : "执行完成";
+        const key = processKey(message, `group:${actionBuffer[0].id}`);
+        const lazy = !hasOverride && !state.expandedProcess.has(key);
         rendered.push(processDisclosure(`${streamGroupLabel(actionBuffer)} · ${statusText}`,
-          actionBuffer.map((entry) => streamActionHtml(message, entry)).join(""),
-          processKey(message, `group:${actionBuffer[0].id}`), `stream-action-group ${groupStatus} ${actionBuffer.some((entry) => entry.kind === "command" && entry.status === "running") ? "command-running" : ""}`));
+          lazy ? "" : actionBuffer.map((entry) => streamActionHtml(message, entry)).join(""),
+          key, `stream-action-group ${groupStatus} ${actionBuffer.some((entry) => entry.kind === "command" && entry.status === "running") ? "command-running" : ""}`,
+          lazy ? `data-action-start="${stream.indexOf(actionBuffer[0])}" data-action-count="${actionBuffer.length}"` : ""));
       }
       actionBuffer = [];
     };
@@ -4580,6 +4669,14 @@
       }
       if (entry.kind === "approval") {
         flushActions();
+        if (entry.status === "pending") {
+          const firstQuestion = Array.isArray(entry.approvalQuestions) && entry.approvalQuestions[0]?.question
+            ? String(entry.approvalQuestions[0].question).trim() : "";
+          const label = entry.approvalType === "user_input"
+            ? (firstQuestion || entry.title || "有待回答的问题")
+            : (entry.title || "有待确认的操作");
+          rendered.push(`<button type="button" class="inline-approval-chip" data-approval-open-inline="${escapeHtml(entry.approvalId || "")}"><i aria-hidden="true"></i><span>${escapeHtml(label)}</span><b>去回答 ›</b></button>`);
+        }
         return;
       }
       actionBuffer.push(entry);
@@ -4591,22 +4688,32 @@
     return `${entries}${showTyping ? `<div class="typing"><i></i><i></i><i></i></div>` : ""}`;
   }
 
-  function completedMessageHtml(message) {
+  function completedParts(message) {
     const stream = Array.isArray(message.stream) ? message.stream : [];
     const finalEntries = stream.filter((entry) =>
       entry.kind === "message" && entry.phase === "final_answer" && String(entry.text || "").trim());
-    const finalEntry = finalEntries.at(-1);
-    const processEntries = stream.filter((entry) => entry !== finalEntry);
-    const processHtml = streamHtml(message, processEntries) || activityHtml(message);
+    const fallbackMessageEntry = !finalEntries.length && !String(message.text || "").trim()
+      ? stream.filter((entry) => entry.kind === "message" && String(entry.text || "").trim()).at(-1)
+      : null;
+    const finalEntry = finalEntries.at(-1) || fallbackMessageEntry;
+    const processEntries = stream.filter((entry) => entry !== finalEntry && entry.kind !== "approval" && entry.kind !== "image");
+    return { finalEntry, processEntries };
+  }
+
+  function completedMessageHtml(message) {
+    const { finalEntry, processEntries } = completedParts(message);
+    const key = processKey(message, "process");
+    const lazy = !state.expandedProcess.has(key);
+    const processHtml = lazy ? "" : streamHtml(message, processEntries) || activityHtml(message);
     const processCount = processEntries.length || visibleActivities(message).length;
     const duration = formatTaskDuration(taskDurationMs(message));
     const failed = message.status === "failed";
     const interrupted = message.status === "interrupted";
     const stateLabel = failed ? "执行未完成" : interrupted ? "执行已暂停" : "执行过程";
     const resultText = finalEntry?.text || message.text || (failed ? "任务未完成。" : "任务已完成。");
-    const processSummary = processHtml ? processDisclosure(
+    const processSummary = processCount ? processDisclosure(
       `${stateLabel} · ${processCount ? `${processCount} 项 · ` : ""}${duration}`,
-      processHtml, processKey(message, "process"), `completed-process ${message.status || "completed"}`)
+      processHtml, key, `completed-process ${message.status || "completed"}`, lazy ? "data-lazy-process" : "")
       : (failed || interrupted) ? `<p class="process-line">${stateLabel} · ${duration}</p>` : "";
     return `${processSummary}<div class="completed-result"><div class="stream-message final ${message.status || "completed"}">${textHtml(resultText)}</div></div>`;
   }
@@ -4669,13 +4776,14 @@
           </div>` : ""}
         </div>`;
     }
+    const finished = ["completed", "failed", "interrupted"].includes(message.status);
     const streamedImageIds = new Set(
       (message.stream || []).filter((entry) => entry.kind === "image").map((entry) => entry.imageId));
+    const cardIds = new Set((message.artifacts || []).filter(isImageArtifact).map((artifact) => artifact.id));
     const deliveredImages = (message.images || [])
-      .filter((image) => image.source === "delivery" || !streamedImageIds.has(image.id))
+      .filter((image) => !cardIds.has(image.artifactId) && (finished || !streamedImageIds.has(image.id)))
       .map((image) => inlineImageHtml(image, "delivery-image"))
       .join("");
-    const finished = ["completed", "failed", "interrupted"].includes(message.status);
     const hasCopyable = Boolean(messagePlainText(message));
     const allMsgs = state.active?.messages || [];
     const isLatestAssistant = allMsgs.length > 0 && allMsgs[allMsgs.length - 1]?.id === message.id;
@@ -4837,7 +4945,7 @@
     clearTimeout(collapseResizeTimer);
     collapseResizeTimer = setTimeout(() => {
       const anchor = rotationAnchor;
-      renderMessages(true);
+      renderMessages(true, true);
       requestAnimationFrame(() => requestAnimationFrame(() => restoreRotationAnchor(anchor)));
       setTimeout(() => {
         restoreRotationAnchor(anchor);
@@ -4853,18 +4961,21 @@
   window.screen.orientation?.addEventListener?.("change", beginOrientationChange);
   window.addEventListener("resize", finishViewportResize);
 
-  function syncUserMessageCollapse(article, message) {
+  function measureUserMessage(article, message) {
     if (message.role !== "user" || !message.text) return;
     const copy = article.querySelector(".user-message-copy");
     const content = copy?.querySelector(".user-message-rich");
     const button = article.querySelector(".user-message-toggle");
     if (!copy || !content || !button) return;
-    article.classList.remove("long-message");
     const style = getComputedStyle(content);
     const lineHeight = Number.parseFloat(style.lineHeight) ||
       Number.parseFloat(style.fontSize) * 1.65;
     const needsCollapse = content.scrollHeight > lineHeight * 7 + 2;
     const expanded = needsCollapse && state.expandedMessages.has(message.id);
+    return { article, button, needsCollapse, expanded };
+  }
+
+  function applyUserCollapse({ article, button, needsCollapse, expanded }) {
     article.classList.toggle("long-message", needsCollapse);
     article.classList.toggle("expanded", expanded);
     button.hidden = !needsCollapse;
@@ -4984,10 +5095,10 @@
     });
   }
 
-  function renderMessages(keepPosition = false) {
+  function renderMessages(keepPosition = false, remeasure = false) {
     if (messageRenderFrame) { cancelAnimationFrame(messageRenderFrame); messageRenderFrame = 0; }
     const list = $("#messageList");
-    const scrollAnchor = keepPosition ? captureMessageScrollAnchor() : null;
+    const scrollAnchor = keepPosition ? (latestPinned ? { stickToLatest: true } : captureMessageScrollAnchor()) : null;
     const renderEpoch = ++messageRenderEpoch;
     const messages = [...(state.active?.messages || [])];
     if (state.optimisticMessage) {
@@ -5016,7 +5127,20 @@
           : [message, ...steers]
       ));
     });
-    $("#welcome").hidden = !initialConversationReady || orderedMessages.length > 0;
+    const opening = Boolean(openingThread && openingThread.id === state.activeId);
+    $("#welcome").hidden = opening || !initialConversationReady || orderedMessages.length > 0;
+    list.setAttribute("aria-busy", String(opening));
+    let hint = document.getElementById("conversationLoading");
+    if (opening && !orderedMessages.length) {
+      if (!hint) {
+        hint = document.createElement("div");
+        hint.id = "conversationLoading";
+        hint.setAttribute("role", "status");
+        hint.style.cssText = "position:absolute;top:30%;left:10%;width:80%;text-align:center;opacity:.7;font-size:14px;pointer-events:none";
+        list.before(hint);
+      }
+      hint.textContent = "正在读取对话…";
+    } else hint?.remove();
     renderComposerProjectStrip();
     $("#chatStage").classList.toggle("empty-conversation", orderedMessages.length === 0);
     if (!orderedMessages.length) $("#chatStage").scrollTop = 0;
@@ -5030,6 +5154,7 @@
       }
     });
     const messageNodes = new Map([...list.children].map(node => [node.dataset.message, node]));
+    const measure = [];
     orderedMessages.forEach((message, index) => {
       let article = messageNodes.get(message.id);
       const isNew = !article;
@@ -5037,8 +5162,12 @@
         article = document.createElement("article");
         article.dataset.message = message.id;
       }
-      const signature = fingerprint(message);
-      if (article.dataset.fingerprint !== signature) {
+      // Delta merges retain prefix objects. Only the local pending message mutates in place.
+      const reuse = message !== state.optimisticMessage && renderedMessages.get(article) === message;
+      const signature = reuse && article.dataset.fingerprint || fingerprint(message);
+      const dirty = article.dataset.fingerprint !== signature;
+      renderedMessages.set(article, message);
+      if (dirty) {
         article.className = `message ${message.role} ${message.status || ""} ${message.steeredInto ? "guided" : ""}`;
         const html = messageInnerHtml(message);
         if (!isNew && message.role === "assistant" && article.dataset.status === "running" && message.status === "running") {
@@ -5053,8 +5182,13 @@
         list.insertBefore(article, reference || null);
         changed = true;
       }
-      syncUserMessageCollapse(article, message);
+      if ((dirty || remeasure) && message.role === "user") {
+        article.classList.remove("long-message");
+        measure.push([article, message]);
+      }
     });
+    // Read all heights after insertions, then write classes without forcing layout per row.
+    measure.map(([article, message]) => measureUserMessage(article, message)).filter(Boolean).forEach(applyUserCollapse);
     if (changed) {
       requestAnimationFrame(() => {
         if (renderEpoch !== messageRenderEpoch) return;
@@ -5071,7 +5205,7 @@
     renderApprovalDock();
     setBusy(busy);
     renderTaskStatus();
-    renderArtifactWorkspace({ autoOpen: true });
+    if (!opening) renderArtifactWorkspace({ autoOpen: true });
     for (const [key, transfer] of state.artifactDownloads) applyArtifactDownload(key, transfer);
     clearTimeout(pollTimer);
     if (!state.supportsSse && busy && state.activeId && state.appVisible) {
@@ -5094,9 +5228,11 @@
     document.body.classList.toggle("power-paused", !state.appVisible);
     clearTimeout(pollTimer);
     clearTimeout(summaryTimer);
+    summaryTimer = 0;
     if (!state.appVisible) {
       saveDraft();
-      if (state.supportsSse) bridge()?.unsubscribeConversationEvents?.();
+      // Native Android keeps a short SSE grace period so brief app switches reconnect instantly.
+      if (state.supportsSse && !state.nativeInitialized) bridge()?.unsubscribeConversationEvents?.();
       return;
     }
     scheduleSummaryRefresh();
@@ -5251,37 +5387,62 @@
   function selectConversation(id) {
     if (!id) return;
     if (state.transmitting) { toast("消息正在送达，完成后即可切换对话"); return; }
-    const reopeningCurrent = state.active?.id === id;
+    closeDrawer();
+    if (state.activeId === id && (state.active?.id === id || openingThread?.id === id) && !state.switchFailed) {
+      scrollOpenedConversationToLatest(id);
+      return;
+    }
     hideSelectionQuoteBar();
-    if (!reopeningCurrent) saveDraft();
-    if (!reopeningCurrent) {
-      closeArtifact();
-      state.artifactKey = "";
-      state.artifactAutoOpened = "";
-      state.artifactDismissed = "";
-      state.activeTool = null;
-      renderActiveTool();
-      setToolsMenu(false);
+    saveDraft();
+    rememberTurn(state.active);
+    closeArtifact();
+    const frame = $("#artifactFrame");
+    if (frame?.dataset.version) {
+      delete frame.dataset.version;
+      frame.src = "about:blank";
     }
+    state.artifactKey = "";
+    state.artifactAutoOpened = "";
+    state.artifactDismissed = "";
+    state.activeTool = null;
+    renderActiveTool();
+    setToolsMenu(false);
     state.activeId = id;
-    {
-      state.active = null;
-      state.optimisticMessage = null;
-      state.loadingOlder = false;
-      state.olderRequest = null;
-      if (!reopeningCurrent) restoreDraft();
-      renderMessages();
-    }
+    state.active = null;
+    state.optimisticMessage = null;
+    state.loadingOlder = false;
+    state.olderRequest = null;
+    state.switchFailed = false;
+    const ticket = openingThread = { id };
     latestPinned = true;
     pendingLatestConversationId = id;
     localStorage.setItem("wit_active_conversation", id);
-    closeDrawer();
-    renderConversations();
-    setConnected(true, "读取对话中");
-    if (reopeningCurrent) scrollOpenedConversationToLatest(id);
+    restoreDraft();
+    // Start the read before rebuilding the message DOM. Keep sidebar buttons in place.
     if (state.supportsSse && state.appVisible) {
       bridge()?.subscribeConversationEvents?.(id);
     } else bridge()?.requestConversation?.(id);
+    if (openingThread !== ticket) return;
+    for (const row of $("#conversationList").querySelectorAll(".conversation-row")) {
+      row.classList.toggle("active", row.dataset.id === id);
+    }
+    setConnected(true, "读取对话中");
+    const summary = state.conversations.find(item => item.id === id);
+    const canRestore = state.browser && state.authenticated && verifiedConversationIds.has(id);
+    const cached = canRestore && recentTurns.get(id);
+    if (cached) {
+      applyConversation(cached, false, true);
+      return;
+    }
+    renderMessages();
+    if (canRestore && state.cacheScope && summary?.updatedAt) {
+      readCachedRecord(`conversation-tail:${id}`).then(tail => {
+        if (ticket !== openingThread || state.activeId !== id || state.active || state.transmitting ||
+            !verifiedConversationIds.has(id) || tail?.id !== id || !Array.isArray(tail.messages) ||
+            tail.updatedAt !== summary.updatedAt) return;
+        applyConversation(tail, false, true);
+      }).catch(() => {});
+    }
   }
 
   function mergeVisibleConversation(conversation) {
@@ -5299,48 +5460,94 @@
     return conversation;
   }
 
-  function applyConversation(conversation, streaming = false) {
+  function applyConversation(conversation, streaming = false, cached = false) {
     if (!conversation || conversation.id !== state.activeId) return;
+    if (!cached) { openingThread = null; state.switchFailed = false; }
     initialConversationReady = true;
     const wasBusy = state.busy;
     conversation = preservePendingModel(mergeVisibleConversation(conversation));
     state.active = conversation;
+    const prevModel = state.model;
+    const prevReasoning = state.reasoning;
+    const prevAccessMode = state.accessMode;
+    const prevProfile = state.codexProfile;
+    const prevWorkDir = state.workDir;
+    const prevProjectId = state.workspaceProjectId;
     state.model = conversation.model || state.model;
     state.reasoning = conversation.reasoning || state.reasoning;
     state.accessMode = conversation.accessMode || state.accessMode;
-    if (state.codexProfile !== (conversation.codexProfile || "default")) {
+    const nextProfile = conversation.codexProfile || "default";
+    const profileChanged = prevProfile !== nextProfile;
+    if (profileChanged) {
       state.draftModel = null;
       state.draftReasoning = null;
       state.usage = null;
       state.usageStale = false;
     }
-    state.codexProfile = conversation.codexProfile || "default";
-    hydrateCachedUsage(state.codexProfile);
+    state.codexProfile = nextProfile;
     state.workDir = conversation.workDir || "";
     state.workspaceProjectId = conversation.workspaceProjectId || null;
-    restorePreferredSettings(conversation);
-    persistConversation(state.active);
-    hydrateCachedUsage(state.codexProfile);
-  updateModelControls();
-    setConnected(true, conversation.busy ? "Witt 正在处理" : "服务器在线");
+    const controlsChanged = !streaming || profileChanged ||
+      prevModel !== state.model || prevReasoning !== state.reasoning ||
+      prevAccessMode !== state.accessMode || prevWorkDir !== state.workDir ||
+      prevProjectId !== state.workspaceProjectId;
+    if (!streaming || profileChanged) {
+      hydrateCachedUsage(state.codexProfile);
+    }
+    if (cached) {
+      // Show the local tail only. Keep the server authoritative for settings and side effects.
+      updateModelControls();
+      renderMessages();
+      setConnected(true, "正在同步对话");
+      return;
+    }
+    if (!streaming) {
+      restorePreferredSettings(conversation);
+    }
+    if (streaming) {
+      schedulePersistConversation(state.active);
+    } else {
+      persistConversation(state.active);
+    }
+    if (controlsChanged) {
+      updateModelControls();
+    }
+    const nextBusy = (conversation.messages || []).some(message => message.role === "assistant" &&
+      (message.status === "queued" || message.status === "running"));
+    setConnected(true, (conversation.busy || nextBusy) ? "Witt 正在处理" : "服务器在线");
     if (streaming) {
       // Status transitions must stay synchronous even when painting is coalesced.
-      setBusy((conversation.messages || []).some(message => message.role === "assistant" &&
-        (message.status === "queued" || message.status === "running")));
+      setBusy(nextBusy);
       scheduleMessageRender();
     } else renderMessages(true);
     if (!streaming) dismissBoot();
     if (pendingLatestConversationId === conversation.id) {
       scrollOpenedConversationToLatest(conversation.id, true);
     }
-    updateQuotaStatus();
-    if (!state.usage || state.usageStale) refreshUsage();
+    if (!streaming || profileChanged || (wasBusy && !state.busy)) {
+      updateQuotaStatus();
+      if (!state.usage || state.usageStale) refreshUsage();
+    }
     const summary = state.conversations.find((item) => item.id === conversation.id);
     if (summary) {
+      const nextLastMessage = conversation.lastMessage ||
+        conversation.messages?.at(-1)?.text || summary.lastMessage;
+      const nextTaskState = conversation.taskStatus?.state || "";
+      const nextTaskLabel = conversation.taskStatus?.label || "";
+      const sidebarChanged = (!streaming && (summary.updatedAt !== conversation.updatedAt || Boolean(state.historyResults))) ||
+        summary.title !== conversation.title ||
+        Boolean(summary.busy) !== Boolean(state.busy) ||
+        (summary.taskStatus?.state || "") !== nextTaskState ||
+        (summary.taskStatus?.label || "") !== nextTaskLabel ||
+        Boolean(summary.pinned) !== Boolean(conversation.pinned) ||
+        (summary.project || "") !== (conversation.project || "") ||
+        (summary.workspaceProjectId || null) !== (conversation.workspaceProjectId || null) ||
+        (summary.model || "") !== (conversation.model || summary.model || "") ||
+        (summary.provider || "") !== (conversation.provider || summary.provider || "") ||
+        (summary.codexProfile || "") !== (conversation.codexProfile || summary.codexProfile || "");
       summary.title = conversation.title;
       summary.updatedAt = conversation.updatedAt;
-      summary.lastMessage = conversation.lastMessage ||
-        conversation.messages?.at(-1)?.text || summary.lastMessage;
+      summary.lastMessage = nextLastMessage;
       summary.busy = state.busy;
       summary.taskStatus = conversation.taskStatus;
       summary.pinned = conversation.pinned;
@@ -5349,10 +5556,18 @@
       summary.model = conversation.model || summary.model;
       summary.provider = conversation.provider || summary.provider;
       summary.codexProfile = conversation.codexProfile || summary.codexProfile;
-      renderConversations();
-      persistConversationList();
+      if (sidebarChanged) {
+        renderConversations();
+      }
+      if (streaming && Boolean(wasBusy) === Boolean(state.busy)) {
+        schedulePersistConversationList();
+      } else {
+        persistConversationList();
+      }
     }
     if (wasBusy && !state.busy) {
+      persistConversation(state.active);
+      persistConversationList();
       bridge()?.requestConversations?.();
       if (completionReminder && state.appVisible) toast(`${conversation.title || "当前任务"} · ${conversation.taskStatus?.label || "执行已结束"}`);
     }
@@ -5410,11 +5625,13 @@
       ? state.sendRequestIds
       : typeof transport?.sendChatMessageWithRequestId === "function";
     try {
-      if (supportsRequestIds) {
+      if (window.WittNative && state.sendRequest.fastMode) {
+        transport.sendChatMessageFast(state.activeId, text, JSON.stringify(uploadedIds), state.sendRequest.id, toolMode);
+      } else if (supportsRequestIds) {
         if (window.WittNative) {
           transport.sendChatMessageWithRequestId(state.activeId, text, JSON.stringify(uploadedIds), state.sendRequest.id);
         } else {
-          transport.sendChatMessageWithRequestId(state.activeId, text, JSON.stringify(uploadedIds), state.sendRequest.id, toolMode);
+          transport.sendChatMessageWithRequestId(state.activeId, text, JSON.stringify(uploadedIds), state.sendRequest.id, toolMode, state.sendRequest.fastMode);
         }
       } else if (typeof transport?.sendChatMessage === "function") {
         if (window.WittNative) {
@@ -5448,13 +5665,21 @@
     }
     const rawText = activeQuote ? composeQuotedMessageText(activeQuote.text, inputText) : inputText;
     const toolMode = String(options.toolMode || state.activeTool || "");
-    const signature = JSON.stringify([state.activeId, rawText, toolMode, files.map((file) => file.id)]);
-    if (state.sendRequest?.signature !== signature) state.sendRequest = { signature, id: crypto.randomUUID(), fileIds: files.map((file) => file.id), uploadedByFile: {} };
+    const fastMode = Boolean(supportsFastMode(state.model) && localStorage.getItem(fastModeKey()) === "1");
+    const signature = JSON.stringify([state.activeId, rawText, toolMode, fastMode, files.map((file) => file.id)]);
+    if (state.sendRequest?.signature !== signature) state.sendRequest = { signature, fastMode, id: crypto.randomUUID(), fileIds: files.map((file) => file.id), uploadedByFile: {} };
     saveDraft();
     hideSelectionQuoteBar();
     state.transmitting = true;
     state.lastSubmittedText = isPrefill ? "" : inputText;
     state.lastSubmittedQuoteId = activeQuote ? activeQuote.id : "";
+    if (!isPrefill && inputText) {
+      const inputEl = $("#messageInput");
+      if (inputEl) {
+        inputEl.value = "";
+        inputEl.style.height = "";
+      }
+    }
     state.optimisticMessage = {
       id: `local-${Date.now()}`,
       role: "user",
@@ -5475,9 +5700,8 @@
         : null,
     };
     setBusy(state.busy);
-    renderMessages();
     ensureConversation(() => {
-      state.sendRequest.signature = JSON.stringify([state.activeId, rawText, toolMode, files.map((file) => file.id)]);
+      state.sendRequest.signature = JSON.stringify([state.activeId, rawText, toolMode, fastMode, files.map((file) => file.id)]);
       if (files.length) {
         const waitingFiles = files.filter((file) => !state.sendRequest.uploadedByFile[file.id]);
         state.pendingSend = { text: rawText, toolMode, waiting: new Set(waitingFiles.map((file) => file.id)) };
@@ -5496,6 +5720,7 @@
         sendPreparedMessage(rawText, [], toolMode);
       }
     });
+    renderMessages();
   }
 
   function resetComposer() {
@@ -5521,6 +5746,7 @@
         if (boot) boot.style.visibility = "hidden";
       }
       state.nativeInitialized = true;
+      state.browser = Boolean(info.browser);
       state.openAccess = Boolean(info.openAccess);
       document.body.classList.add("native");
       const version = String(info.version || window.DropVaultAndroid?.getVersion?.() || "");
@@ -5528,6 +5754,7 @@
       state.supportsArtifactDownloadProgress = Boolean(info.artifactDownloadProgress);
       state.workspaceFeatures = Boolean(info.workspaceFeatures);
       state.sendRequestIds = Boolean(info.sendRequestIds);
+      state.fastModeTransport = Boolean(info.fastMode);
       state.workspaceOperations = Boolean(info.workspaceOperations);
       // Do not expose controls whose native transport is absent in older APKs.
       $("#workspaceOverviewButton").hidden = true;
@@ -5578,7 +5805,7 @@
         applyPrincipalPolicy(payload.principal);
         $("#adminSettingsButton").hidden = false;
         updateSyncedDevicesSummary(payload.syncedDeviceCount || 1);
-        $("#workspaceOverviewButton").hidden = true;
+        $("#workspaceOverviewButton").hidden = !(state.workspaceFeatures && state.admin);
       syncServerClusterVisibility();
         $("#codexAccountsButton").hidden = !state.admin && state.allowedCodexProfiles.length < 2;
         hideActivation();
@@ -5587,7 +5814,7 @@
         bridge()?.requestCapabilities?.();
       if (!state.codexAccounts.length) bridge()?.requestCodexAccounts?.();
         refreshUsage();
-        hydrateConversationCache().finally(() => bridge()?.requestConversations?.());
+        loadConversationList();
         return;
       }
       if (payload.initialized) {
@@ -5618,7 +5845,8 @@
       toast(`已激活：${payload.principal?.label || "此设备"}`);
       state.cacheHydrated = false;
       state.cacheScope = "";
-      hydrateConversationCache().finally(() => bridge()?.requestConversations?.());
+      resetSwitchCache();
+      loadConversationList();
     },
     onPairJoined(json) {
       clearTimeout(pairJoinTimeout);
@@ -5645,6 +5873,7 @@
       state.conversations = [];
       state.cacheHydrated = false;
       state.cacheScope = "";
+      resetSwitchCache();
       bridge()?.requestAuthStatus?.();
     },
     onPairJoinError(message) {
@@ -5667,6 +5896,7 @@
       state.conversations = [];
       state.cacheHydrated = false;
       state.cacheScope = "";
+      resetSwitchCache();
       showActivation("已退出登录。输入邀请码或同账号配对码（WITT-PAIR-...）重新登录。");
       if ($("#activateInviteButton")) {
         $("#activateInviteButton").disabled = false;
@@ -5681,6 +5911,9 @@
     },
     onConversations(json) {
       const payload = JSON.parse(json);
+      state.cacheHydrated = true;
+      verifiedConversationIds = new Set((payload.conversations || []).map(item => item.id));
+      for (const id of recentTurns.keys()) if (!verifiedConversationIds.has(id)) recentTurns.delete(id);
       const finishedElsewhere = (payload.conversations || []).filter((item) =>
         item.id !== state.activeId && !item.busy && state.conversations.some((old) => old.id === item.id && old.busy));
       state.conversations = (payload.conversations || []).map(preservePendingModel);
@@ -5693,6 +5926,7 @@
       setConnected(true, "服务器在线");
       loadProjects();
       renderConversations();
+      if (openingThread?.id === state.activeId && verifiedConversationIds.has(state.activeId)) return;
       if (state.activeId && state.active && state.active.id === state.activeId) {
         const latestSummary = state.conversations.find((item) => item.id === state.activeId);
         if (latestSummary && latestSummary.updatedAt && latestSummary.updatedAt !== state.active.updatedAt) {
@@ -5801,6 +6035,7 @@
       toast(operation === "upload" ? "文件已上传" : "文件已保存");
     },
     onConversationCreated(json) {
+      openingThread = null;
       state.loadingOlder = false;
       state.olderRequest = null;
       const conversation = JSON.parse(json).conversation;
@@ -6054,6 +6289,11 @@
       if (clientRequestId && clientRequestId !== state.sendRequest?.id) return;
       state.pendingSend = null;
       state.transmitting = false;
+      const inputEl = $("#messageInput");
+      if (inputEl && !inputEl.value.trim() && state.lastSubmittedText) {
+        inputEl.value = state.lastSubmittedText;
+        inputEl.style.height = "";
+      }
       if (state.optimisticMessage) state.optimisticMessage.status = "failed";
       setBusy(state.busy);
       renderMessages(true);
@@ -6132,7 +6372,7 @@
     onUsageError(message) {
       state.usageLoading = false;
       $("#usageContent").innerHTML = `
-        <div class="usage-error"><strong>暂时无法读取用量</strong><small>${escapeHtml(message || "稍后再试")}</small><button id="retryUsage">重新读取</button></div>`;
+        <div class="usage-error"><strong>暂时无法读取额度</strong><small>${escapeHtml(message || "稍后再试")}</small><button id="retryUsage">重新读取</button></div>`;
       $("#retryUsage")?.addEventListener("click", () => {
         state.usageLoading = true;
         renderUsage();
@@ -6227,6 +6467,8 @@
       toast(message || "设备管理操作失败");
     },
     onChatError(message) {
+      if (openingThread) state.switchFailed = true;
+      openingThread = null;
       pendingModelSettings.clear();
       initialConversationReady = true;
       dismissBoot();
@@ -6284,6 +6526,10 @@
         state.active = null;
         localStorage.removeItem("wit_active_conversation");
       }
+      recentTurns.delete(id);
+      verifiedConversationIds.delete(id);
+      if (openingThread?.id === id) openingThread = null;
+      deleteCachedRecord(`conversation-tail:${id}`);
       deleteCachedRecord(`conversation:${id}`);
       state.archiveId = null;
       closeArchiveDialog();
@@ -6446,6 +6692,7 @@
     state.accessMode=preference?.accessMode||state.accessMode;
     state.draftModel=state.model;state.draftReasoning=state.reasoning;state.usage=null;state.usageLoading=false;
     persistModelPreference();
+    openingThread = null;
     state.activeId = null;
     state.active = null;
     updateHeaderCapsule();
@@ -6604,6 +6851,12 @@
     if (event.target.closest("[data-approval-reopen]")) {
       dock.classList.remove("minimized");
       document.body.classList.add("approval-dock-open");
+      const form = dock.querySelector("[data-approval-input-form]");
+      const carousel = form?.querySelector("[data-approval-carousel]");
+      if (form && carousel) {
+        const page = Number(form.dataset.approvalPage || 0);
+        requestAnimationFrame(() => setApprovalPage(form, page, false));
+      }
       return;
     }
     if (event.target.closest("[data-approval-minimize]")) {
@@ -6942,7 +7195,22 @@
     const label = $("#inviteLabel").value.trim() || "新设备";
     bridge()?.createInvite?.(label, 1);
   });
-  $("#deviceList").addEventListener("click", (event) => {
+  $("#deviceList").addEventListener("click", async (event) => {
+    const restore = event.target.closest("[data-restore-device]");
+    if (restore) {
+      restore.disabled = true;
+      const id = encodeURIComponent(restore.dataset.restoreDevice);
+      try {
+        const endpoint = window.WittNative ? `chat/projects?view=device-restore&deviceId=${id}` : `admin/devices/${id}/restore`;
+        await window.WittFeatures.request(endpoint, "POST", {});
+        toast("已恢复访问");
+        bridge()?.requestAdminDevices?.();
+      } catch (error) {
+        restore.disabled = false;
+        toast(error.message || "恢复失败，请重试");
+      }
+      return;
+    }
     const edit = event.target.closest("[data-edit-device-note]");
     const cancel = event.target.closest("[data-cancel-device-note]");
     if (edit || cancel) {
@@ -6984,9 +7252,6 @@
       startNewGptAccountLogin();
       return;
     }
-    const day = event.target.closest("[data-usage-date]");
-    if (!day) return;
-    toast(`${day.dataset.usageDate} · ${Number(day.dataset.usageTokens || 0).toLocaleString("zh-CN")} tokens`);
   });
   $("#refreshQuota")?.addEventListener("click", () => {
     if (state.usageLoading) return;
@@ -7026,6 +7291,8 @@
   });
   $("#imageViewerBackdrop").addEventListener("click", closeImageViewer);
   $("#messageList").addEventListener("click", (event) => {
+    const play = event.target.closest("[data-play-mp4]");
+    if (play) { playMessageVideo(play); return; }
     const download = event.target.closest("[data-download-artifact]");
     if (download) {
       const messageId = download.dataset.message;
@@ -7250,7 +7517,7 @@
   let approvalScrollFrame = 0;
   $("#approvalDock").addEventListener("scroll", (event) => {
     const carousel = event.target.closest?.("[data-approval-carousel]");
-    if (!carousel) return;
+    if (!carousel || carousel.dataset.single === "1") return;
     cancelAnimationFrame(approvalScrollFrame);
     approvalScrollFrame = requestAnimationFrame(() => {
       const form = carousel.closest("[data-approval-input-form]");
@@ -7277,6 +7544,18 @@
       article.classList.toggle("expanded", state.expandedMessages.has(article.dataset.message));
       messageToggle.textContent = article.classList.contains("expanded") ? "收起" : "展开全文";
       messageToggle.setAttribute("aria-expanded", String(article.classList.contains("expanded")));
+      return;
+    }
+    const inlineApproval = event.target.closest("[data-approval-open-inline]");
+    if (inlineApproval) {
+      renderApprovalDock();
+      const dock = $("#approvalDock");
+      if (dock && !dock.hidden) {
+        dock.classList.remove("minimized");
+        document.body.classList.add("approval-dock-open");
+        const firstControl = dock.querySelector('input:not([hidden]), button[type="submit"]:not([hidden])');
+        firstControl?.focus?.({ preventScroll: true });
+      }
       return;
     }
     const approvalButton = event.target.closest("[data-approval-choice]");
@@ -7314,6 +7593,19 @@
     if (!node.isConnected) return;
     if (node.open) state.expandedProcess.add(node.dataset.processKey);
     else state.expandedProcess.delete(node.dataset.processKey);
+    if (node.open && node.matches("[data-lazy-process], [data-action-start]")) {
+      const message = renderedMessages.get(node.closest("article.message"));
+      const body = node.querySelector(":scope > .process-body");
+      if (message && body && !body.hasChildNodes()) {
+        if (node.hasAttribute("data-lazy-process")) {
+          body.innerHTML = streamHtml(message, completedParts(message).processEntries) || activityHtml(message);
+        } else {
+          const start = Number(node.dataset.actionStart);
+          body.innerHTML = message.stream.slice(start, start + Number(node.dataset.actionCount))
+            .map(entry => streamActionHtml(message, entry)).join("");
+        }
+      }
+    }
     if (node.open && node.hasAttribute("data-inline-detail")) loadInlineDetail(node);
   }, true);
   document.addEventListener("submit", (event) => {
@@ -7517,6 +7809,11 @@
   $("#quickModelQuotaBar")?.addEventListener("click", () => {
     setQuickModelMenu(false);
     openProfile();
+  });
+  $("#codexFastMode").addEventListener("click", () => {
+    if (!supportsFastMode(state.draftModel || state.model)) return;
+    localStorage.setItem(fastModeKey(), localStorage.getItem(fastModeKey()) === "1" ? "0" : "1");
+    renderQuickModelPicker();
   });
   $("#composerQuotaPill")?.addEventListener("click", () => {
     openProfile();
@@ -7728,6 +8025,68 @@
       else { if (added) pins.add(id); else pins.delete(id); localStorage.setItem("wit_pinned_conversations", JSON.stringify([...pins])); renderConversations(); }
     },
     refreshMath: () => { document.querySelectorAll(".message").forEach((node) => delete node.dataset.fingerprint); renderMessages(true); },
+    activeConversationId: () => state.activeId || "",
+    activeConversationMeta: () => state.active ? {
+      id: state.active.id,
+      totalMessages: Number(state.active.totalMessages || state.active.messages?.length || 0),
+      messageOffset: Number(state.active.messageOffset || 0),
+      hasMore: Boolean(state.active.hasMore),
+    } : null,
+    ensureMessageLoaded: async (messageId, targetIndex = 0) => {
+      if (!state.active || !state.activeId) return false;
+      const findNode = () => messageId
+        ? $("#messageList")?.querySelector(`:scope > article.message[data-message="${CSS.escape(messageId)}"]`)
+        : null;
+      if (findNode()) {
+        latestPinned = false;
+        return true;
+      }
+      if (!state.active.hasMore || !window.WittFeatures?.request) return Boolean(findNode());
+      const convId = state.activeId;
+      let guard = 0;
+      let loadedAny = false;
+      while (state.active && state.activeId === convId && state.active.hasMore && guard < 25) {
+        if (findNode()) break;
+        const currentOffset = Number(state.active.messageOffset || 0);
+        if (currentOffset <= 0) break;
+        const wanted = Number.isInteger(targetIndex) && targetIndex >= 0
+          ? Math.max(20, currentOffset - targetIndex + 2)
+          : 40;
+        const limit = Math.min(100, wanted);
+        const params = new URLSearchParams({ before: String(currentOffset), limit: String(limit) });
+        const endpoint = window.WittNative ? "artifact-content" : "messages";
+        if (window.WittNative) params.set("view", "history-page");
+        const payload = await window.WittFeatures.request(`chat/conversations/${convId}/${endpoint}?${params}`);
+        if (!state.active || state.activeId !== convId) return false;
+        const page = payload?.conversation;
+        const pageOffset = Number(page?.messageOffset);
+        if (!page || !Number.isInteger(pageOffset) || pageOffset < 0 || pageOffset >= currentOffset ||
+            !Array.isArray(page.messages) || !page.messages.length) {
+          break;
+        }
+        const existingIds = new Set((state.active.messages || []).map((m) => m.id));
+        const prepended = page.messages.filter((m) => m && !existingIds.has(m.id));
+        latestPinned = false;
+        state.active = {
+          ...state.active,
+          messageOffset: pageOffset,
+          hasMore: pageOffset > 0,
+          historyBefore: page.historyBefore || prepended[0]?.createdAt || state.active.historyBefore,
+          messages: [...prepended, ...(state.active.messages || [])],
+        };
+        loadedAny = true;
+        guard += 1;
+        const hasTarget = state.active.messages.some((m) => m.id === messageId);
+        if (pageOffset <= targetIndex || hasTarget) break;
+      }
+      if (loadedAny && state.active && state.activeId === convId) {
+        latestPinned = false;
+        persistConversation();
+        renderMessages(true);
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      }
+      return Boolean(findNode());
+    },
   };
   // Message action buttons: copy, edit-resend, regenerate
   $("#messageList").addEventListener("click", async (event) => {
@@ -8116,7 +8475,7 @@
   document.addEventListener("visibilitychange", () => setAppVisible(!document.hidden));
   window.addEventListener("focus", syncOnReturn);
   setInterval(() => {
-    if (!state.authenticated || !state.appVisible || document.hidden) return;
+    if (!state.authenticated || !state.appVisible || document.hidden || summaryTimer) return;
     bridge()?.requestConversations?.();
   }, 20000);
   // Native calls nativeReady with version and cache scope after the main frame is loaded.

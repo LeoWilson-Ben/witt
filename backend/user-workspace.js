@@ -266,7 +266,19 @@ class UserWorkspace {
     historyUrl.searchParams.set('window', '24h');
     return s.handle(req, res, historyUrl, principal);
   }
-  if(action&&action[2]==='artifact-content'&&req.method==='GET'){this.artifactContent(res,action[1],url.searchParams.get('messageId'),url.searchParams.get('artifactId'),Number(url.searchParams.get('page'))||1).catch(()=>reply(422,{error:'此文件无法生成预览，请下载查看'}));return true;}
+  if(action && action[2] === 'artifact-content' && req.method === 'GET' && url.searchParams.get('view') === 'history-page') {
+    const pageUrl = new URL(url);
+    pageUrl.pathname = `/chat/conversations/${action[1]}/messages`;
+    pageUrl.searchParams.delete('view');
+    return s.handle(req, res, pageUrl, principal);
+  }
+  if(action && action[2] === 'artifact-content' && req.method === 'GET' && url.searchParams.get('view') === 'turns') {
+    const turnsUrl = new URL(url);
+    turnsUrl.pathname = `/chat/conversations/${action[1]}/turns`;
+    turnsUrl.searchParams.delete('view');
+    return s.handle(req, res, turnsUrl, principal);
+  }
+  if(action&&action[2]==='artifact-content'&&req.method==='GET'){this.artifactContent(res,action[1],url.searchParams.get('messageId'),url.searchParams.get('artifactId'),Number(url.searchParams.get('page'))||1,url.searchParams.get('view')).catch(()=>reply(422,{error:'此文件无法生成预览，请下载查看'}));return true;}
   if(!(route==='/chat/projects'&&req.method==='POST'||route==='/chat/schedules'&&req.method==='POST'||project&&['PATCH','POST'].includes(req.method)||schedule&&['PATCH','POST'].includes(req.method)||action&&['cancel','retry'].includes(action[2])&&req.method==='POST'))return false;
   s.readJsonBody(req,5*1024*1024,async(error,body)=>{if(error){reply(400,{error:error.message});return;}try{
    if(action){reply(200,action[2]==='cancel'?this.cancel(action[1],deviceId):this.retry(action[1],deviceId));return;}
@@ -306,8 +318,13 @@ class UserWorkspace {
    else{if(this.data.schedules.length>=100)throw new Error('计划数量已达上限');const item={...this.validateSchedule(body,{},deviceId),id:crypto.randomUUID(),createdAt:new Date(this.clock()).toISOString()};this.data.schedules.push(item);this.save();reply(201,{schedule:this.publicSchedule(item)});}
   }catch(error){reply(400,{error:String(error.message).slice(0,200)});}});return true;
  }
- async artifactContent(res,id,messageId,artifactId,page=1){const s=this.service,c=s.readConversation(id),message=c?.messages.find(m=>m.id===messageId),artifact=message?.artifacts?.find(a=>a.id===artifactId);if(!artifact){s.sendJson(res,404,{error:'文件不存在'});return;}
+ async artifactContent(res,id,messageId,artifactId,page=1,view=''){const s=this.service,c=s.readConversation(id),message=c?.messages.find(m=>m.id===messageId),artifact=message?.artifacts?.find(a=>a.id===artifactId);if(!artifact){s.sendJson(res,404,{error:'文件不存在'});return;}
   const verified=s.deliveryArtifact(artifact.sourcePath,c);if(!verified){s.sendJson(res,410,{error:'文件已移动或不可预览'});return;}
+  if(view==='video'&&/\.mp4$/i.test(artifact.name)){
+   const issued=s.issueArtifactDownloadToken(id,messageId,artifactId);
+   if(issued.errorStatus){s.sendJson(res,issued.errorStatus,{error:issued.error});return;}
+   s.sendJson(res,200,{kind:'video',mimeType:'video/mp4',name:artifact.name,size:verified.size,url:'/vault-api/chat/artifact-downloads/'+issued.token+'?play=1'});return;
+  }
   const text=/\.(txt|md|csv|json|js|ts|tsx|jsx|py|java|kt|dart|css|html|xml|yaml|yml|log|sh|sql|c|h|cpp|rs|go)$/i.test(artifact.name),pdf=/\.pdf$/i.test(artifact.name),image=/^image\//.test(verified.mimeType);
   const limit=text?512*1024:pdf?20*1024*1024:image?10*1024*1024:0;if(!limit){s.sendJson(res,415,{error:'此类型请下载后查看'});return;}if(verified.size>limit){s.sendJson(res,413,{error:'文件较大，请下载后查看'});return;}
   if(pdf){

@@ -17,6 +17,9 @@ class ConversationStore {
       PRAGMA synchronous=NORMAL;
       PRAGMA foreign_keys=ON;
       PRAGMA busy_timeout=5000;
+      PRAGMA temp_store=MEMORY;
+      PRAGMA cache_size=-16384;
+      PRAGMA mmap_size=67108864;
       CREATE TABLE IF NOT EXISTS conversations (
         id TEXT PRIMARY KEY,
         updated_at TEXT NOT NULL,
@@ -29,11 +32,20 @@ class ConversationStore {
         payload_json TEXT NOT NULL,
         PRIMARY KEY (conversation_id, id)
       );
+      CREATE TABLE IF NOT EXISTS stream_details (
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        message_id TEXT NOT NULL,
+        entry_id TEXT NOT NULL,
+        details_json TEXT NOT NULL,
+        PRIMARY KEY (conversation_id, message_id, entry_id)
+      );
       CREATE INDEX IF NOT EXISTS conversations_updated_idx
         ON conversations(updated_at DESC);
       CREATE INDEX IF NOT EXISTS messages_position_idx
         ON messages(conversation_id, position);
       CREATE INDEX IF NOT EXISTS messages_id_idx ON messages(id);
+      CREATE INDEX IF NOT EXISTS stream_details_msg_idx
+        ON stream_details(conversation_id, message_id);
     `);
     this.selectConversation = this.db.prepare(
       "SELECT payload_json FROM conversations WHERE id = ?");
@@ -95,6 +107,40 @@ class ConversationStore {
       WHERE messages.position != excluded.position OR messages.payload_json != excluded.payload_json`);
     this.deleteMessage = this.db.prepare(
       "DELETE FROM messages WHERE conversation_id = ? AND id = ?");
+    this.selectMessageById = this.db.prepare(
+      "SELECT payload_json FROM messages WHERE conversation_id = ? AND id = ?");
+    this.selectStreamDetail = this.db.prepare(
+      "SELECT details_json FROM stream_details WHERE conversation_id = ? AND message_id = ? AND entry_id = ?");
+    this.upsertStreamDetail = this.db.prepare(`
+      INSERT INTO stream_details (conversation_id, message_id, entry_id, details_json)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(conversation_id, message_id, entry_id) DO UPDATE SET
+        details_json=excluded.details_json
+      WHERE stream_details.details_json != excluded.details_json`);
+    this.deleteMessageDetails = this.db.prepare(
+      "DELETE FROM stream_details WHERE conversation_id = ? AND message_id = ?");
+    this.selectTurns = this.db.prepare(`
+      SELECT position, id,
+        json_extract(payload_json, '$.role') AS role,
+        json_extract(payload_json, '$.status') AS status,
+        substr(COALESCE(json_extract(payload_json, '$.text'), ''), 1, 400) AS text,
+        json_extract(payload_json, '$.createdAt') AS createdAt,
+        json_extract(payload_json, '$.attachments[0].name') AS firstAttachmentName,
+        COALESCE(json_array_length(payload_json, '$.attachments'), 0) AS attachmentCount,
+        COALESCE(json_array_length(payload_json, '$.images'), 0) AS imageCount,
+        COALESCE(json_array_length(payload_json, '$.artifacts'), 0) AS artifactCount,
+        (SELECT substr(COALESCE(json_extract(e.value, '$.text'), ''), 1, 400)
+         FROM json_each(messages.payload_json, '$.stream') e
+         WHERE json_extract(e.value, '$.kind') = 'message'
+           AND json_extract(e.value, '$.phase') = 'final_answer'
+           AND length(trim(COALESCE(json_extract(e.value, '$.text'), ''))) > 0
+         ORDER BY e.key DESC LIMIT 1) AS finalStreamText,
+        (SELECT substr(COALESCE(json_extract(e.value, '$.text'), ''), 1, 400)
+         FROM json_each(messages.payload_json, '$.stream') e
+         WHERE json_extract(e.value, '$.kind') = 'message'
+           AND length(trim(COALESCE(json_extract(e.value, '$.text'), ''))) > 0
+         ORDER BY e.key DESC LIMIT 1) AS anyStreamText
+      FROM messages WHERE conversation_id = ? ORDER BY position`);
     // Chat updates arrive as a burst of fine-grained app-server notifications. Persisting the
     // complete conversation for every notification makes long threads monopolize Node's event
     // loop. Keep the live object in memory and coalesce disk writes per conversation instead.
@@ -103,9 +149,11 @@ class ConversationStore {
     this.cacheSizes = new Map();
     this.legacySummaries = new Map();
     this.pendingSaves = new Map();
+    this.persistedSnapshots = new WeakMap();
+    this.persistedDetails = new WeakMap();
     this.saveDelayMs = 1_000;
-    this.maxCachedConversations = options.maxCachedConversations ?? 16;
-    this.maxCacheBytes = options.maxCacheBytes ?? 64 * 1024 * 1024;
+    this.maxCachedConversations = options.maxCachedConversations ?? 24;
+    this.maxCacheBytes = options.maxCacheBytes ?? 128 * 1024 * 1024;
     this.cacheIdleMs = options.cacheIdleMs ?? 10 * 60 * 1_000;
   }
 
@@ -121,7 +169,17 @@ class ConversationStore {
       const conversation = JSON.parse(row.payload_json);
       delete conversation._storageSummary;
       const rows = this.selectMessages.all(id);
-      conversation.messages = rows.map((message) => JSON.parse(message.payload_json));
+      const snapshotMessages = new Map();
+      conversation.messages = rows.map((message, position) => {
+        const parsed = JSON.parse(message.payload_json);
+        snapshotMessages.set(parsed.id, { position, payload: message.payload_json });
+        return parsed;
+      });
+      this.persistedSnapshots.set(conversation, {
+        updatedAt: conversation.updatedAt || "",
+        metadataJson: row.payload_json,
+        messages: snapshotMessages,
+      });
       this.cache.set(id, conversation);
       this.cacheAccess.set(id, Date.now());
       this.cacheSizes.set(id, Buffer.byteLength(row.payload_json) +
@@ -133,27 +191,139 @@ class ConversationStore {
     }
   }
 
+  detailSignatureMatches(cached, conversationId, messageId, entryId, entry, details) {
+    if (!cached || cached.conversationId !== conversationId ||
+        cached.messageId !== messageId || cached.entryId !== entryId ||
+        cached.detailsRef !== details) return false;
+    if (typeof details === "string") return true;
+    if (!details || typeof details !== "object") return cached.detailsRef === details;
+    if (entry.status === "running") return false;
+    return cached.status === entry.status &&
+      cached.output === details.output &&
+      cached.text === details.text &&
+      cached.progress === details.progress &&
+      cached.exitCode === details.exitCode &&
+      cached.summaryLen === (Array.isArray(details.summary) ? details.summary.length : -1) &&
+      cached.contentLen === (Array.isArray(details.content) ? details.content.length : -1) &&
+      cached.changesLen === (Array.isArray(details.changes) ? details.changes.length : -1);
+  }
+
+  recordPersistedDetail(conversationId, messageId, entryId, entry, details) {
+    if (!entry || typeof entry !== "object") return;
+    this.persistedDetails.set(entry, {
+      conversationId,
+      messageId,
+      entryId,
+      status: entry.status,
+      detailsRef: details,
+      output: details && typeof details === "object" ? details.output : undefined,
+      text: details && typeof details === "object" ? details.text : undefined,
+      progress: details && typeof details === "object" ? details.progress : undefined,
+      exitCode: details && typeof details === "object" ? details.exitCode : undefined,
+      summaryLen: details && typeof details === "object" && Array.isArray(details.summary) ? details.summary.length : -1,
+      contentLen: details && typeof details === "object" && Array.isArray(details.content) ? details.content.length : -1,
+      changesLen: details && typeof details === "object" && Array.isArray(details.changes) ? details.changes.length : -1,
+    });
+  }
+
+  prepareMessageForStorage(conversationId, message, pendingDetailWrites) {
+    if (!Array.isArray(message.stream) || !message.stream.length) return message;
+    let hasInlineDetails = false;
+    for (let i = 0; i < message.stream.length; i += 1) {
+      if (message.stream[i] && message.stream[i].details !== undefined) {
+        hasInlineDetails = true;
+        break;
+      }
+    }
+    if (!hasInlineDetails) return message;
+    const leanStream = message.stream.map((entry) => {
+      if (!entry || entry.details === undefined) return entry;
+      const { details, ...rest } = entry;
+      const hasDetails = Boolean(details);
+      if (hasDetails && entry.id) {
+        const cached = this.persistedDetails.get(entry);
+        if (!this.detailSignatureMatches(cached, conversationId, message.id, entry.id, entry, details)) {
+          pendingDetailWrites.push({ messageId: message.id, entryId: entry.id, entry, details });
+        }
+      }
+      return { ...rest, hasDetails };
+    });
+    return { ...message, stream: leanStream };
+  }
+
   persist(conversation) {
     const messages = Array.isArray(conversation.messages) ? conversation.messages : [];
     const metadata = { ...conversation };
     delete metadata.messages;
     metadata._storageSummary = this.summarize(conversation);
-    let bytes = 0;
+    const metadataJson = JSON.stringify(metadata);
+    const prevSnapshot = this.persistedSnapshots.get(conversation);
+    const prevMessages = prevSnapshot?.messages || null;
+    const currentIds = new Set();
+    const pendingMessageWrites = [];
+    const pendingDetailWrites = [];
+    const nextMessages = new Map();
+    let bytes = Buffer.byteLength(metadataJson);
+
+    for (let position = 0; position < messages.length; position += 1) {
+      const message = messages[position];
+      currentIds.add(message.id);
+      const storageMessage = this.prepareMessageForStorage(conversation.id, message, pendingDetailWrites);
+      const payload = JSON.stringify(storageMessage);
+      bytes += Buffer.byteLength(payload);
+      nextMessages.set(message.id, { position, payload });
+      const prev = prevMessages?.get(message.id);
+      if (!prev || prev.position !== position || prev.payload !== payload) {
+        pendingMessageWrites.push({ id: message.id, position, payload });
+      }
+    }
+
+    const removedIds = [];
+    if (prevMessages) {
+      for (const oldId of prevMessages.keys()) {
+        if (!currentIds.has(oldId)) removedIds.push(oldId);
+      }
+    } else {
+      for (const row of this.selectMessageIds.all(conversation.id)) {
+        if (!currentIds.has(row.id)) removedIds.push(row.id);
+      }
+    }
+
+    const metadataChanged = !prevSnapshot ||
+      prevSnapshot.updatedAt !== (conversation.updatedAt || "") ||
+      prevSnapshot.metadataJson !== metadataJson;
+
+    if (!metadataChanged && !removedIds.length && !pendingMessageWrites.length && !pendingDetailWrites.length) {
+      this.cacheSizes.set(conversation.id, bytes);
+      return;
+    }
+
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const metadataJson = JSON.stringify(metadata);
-      bytes += Buffer.byteLength(metadataJson);
-      this.upsertConversation.run(conversation.id, conversation.updatedAt || "", metadataJson);
-      const currentIds = new Set(messages.map((message) => message.id));
-      for (const row of this.selectMessageIds.all(conversation.id)) {
-        if (!currentIds.has(row.id)) this.deleteMessage.run(conversation.id, row.id);
+      if (metadataChanged) {
+        this.upsertConversation.run(conversation.id, conversation.updatedAt || "", metadataJson);
       }
-      messages.forEach((message, position) => {
-        const payload = JSON.stringify(message);
-        bytes += Buffer.byteLength(payload);
-        this.upsertMessage.run(conversation.id, message.id, position, payload);
-      });
+      for (const removedId of removedIds) {
+        this.deleteMessage.run(conversation.id, removedId);
+        this.deleteMessageDetails.run(conversation.id, removedId);
+      }
+      for (const item of pendingMessageWrites) {
+        this.upsertMessage.run(conversation.id, item.id, item.position, item.payload);
+      }
+      for (const detail of pendingDetailWrites) {
+        this.upsertStreamDetail.run(
+          conversation.id, detail.messageId, detail.entryId, JSON.stringify(detail.details));
+      }
       this.db.exec("COMMIT");
+      for (const detail of pendingDetailWrites) {
+        this.recordPersistedDetail(
+          conversation.id, detail.messageId, detail.entryId, detail.entry, detail.details);
+      }
+      this.persistedSnapshots.set(conversation, {
+        updatedAt: conversation.updatedAt || "",
+        metadataJson,
+        messages: nextMessages,
+      });
       this.cacheSizes.set(conversation.id, bytes);
       this.legacySummaries.delete(conversation.id);
     } catch (error) {
@@ -338,6 +508,51 @@ class ConversationStore {
     const index = value.toLowerCase().indexOf(query.toLowerCase());
     const start = Math.max(0, index - 60);
     return `${start ? "…" : ""}${value.slice(start, start + 200)}${value.length > start + 200 ? "…" : ""}`;
+  }
+
+  loadTurnsData(id) {
+    const cached = this.cache.get(id);
+    if (cached) {
+      return { id, archived: Boolean(cached.archived), cachedConversation: cached };
+    }
+    const row = this.selectConversation.get(id);
+    if (!row) return null;
+    try {
+      const metadata = JSON.parse(row.payload_json);
+      if (metadata.archived) return { id, archived: true, rows: [] };
+      const rows = this.selectTurns.all(id);
+      return { id, archived: false, rows };
+    } catch {
+      return null;
+    }
+  }
+
+  loadStreamDetail(conversationId, messageId, entryId) {
+    const cached = this.cache.get(conversationId);
+    if (cached) {
+      const message = cached.messages?.find((item) => item.id === messageId);
+      const entry = message?.stream?.find((item) => item.id === entryId);
+      if (!entry) return null;
+      if (entry.details !== undefined) return entry;
+      if (!entry.hasDetails) return null;
+      const detailRow = this.selectStreamDetail.get(conversationId, messageId, entryId);
+      if (!detailRow) return null;
+      try { return { ...entry, details: JSON.parse(detailRow.details_json) }; }
+      catch { return null; }
+    }
+    const msgRow = this.selectMessageById.get(conversationId, messageId);
+    if (!msgRow) return null;
+    try {
+      const message = JSON.parse(msgRow.payload_json);
+      const entry = message?.stream?.find((item) => item.id === entryId);
+      if (!entry) return null;
+      if (entry.details !== undefined) return entry;
+      const detailRow = this.selectStreamDetail.get(conversationId, messageId, entryId);
+      if (!detailRow) return null;
+      return { ...entry, details: JSON.parse(detailRow.details_json) };
+    } catch {
+      return null;
+    }
   }
 
   findConversationIdByMessageId(messageId) {
