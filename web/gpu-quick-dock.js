@@ -507,7 +507,7 @@
     return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
   }
 
-  async function saveAutoShutdown(enabled, minutes, switchCheaper) {
+  async function saveAutoShutdown(enabled, minutes, switchCheaper, only350w) {
     try {
       const payload = {
         autoShutdownEnabled: Boolean(enabled),
@@ -516,10 +516,13 @@
       if (typeof switchCheaper === "boolean") {
         payload.autoSwitchCheaperEnabled = switchCheaper;
       }
+      if (typeof only350w === "boolean") {
+        payload.onlyCheapest350w = only350w;
+      }
       const next = await api("settings", "POST", payload);
       applyState(next);
       showToast(
-        `⚙ 设置已保存（空闲 ${next.autoShutdownEnabled ? next.autoShutdownMinutes + " 分钟关机" : "不自动关机"} · 自动切更便宜机：${next.autoSwitchCheaperEnabled !== false ? "开" : "关"}）`,
+        `⚙ 设置已保存（专注 ¥1.78：${next.onlyCheapest350w ? "仅抢 350W" : "关"} · 空闲 ${next.autoShutdownEnabled ? next.autoShutdownMinutes + " 分钟关机" : "不自动关机"}）`,
         "success",
         4500
       );
@@ -644,13 +647,14 @@
       </div>
     `).join("");
 
+    const only350w = Boolean(d.onlyCheapest350w);
     let primaryBtnHtml = "";
     if (isRunning) {
       primaryBtnHtml = `<button type="button" class="wgd-btn stop" id="wgdPowerOffBtn">🛑 关闭 GPU 服务器</button>`;
     } else if (isWatching) {
       primaryBtnHtml = `<button type="button" class="wgd-btn warn" id="wgdStopBtn">⏹ 停止自动盯卡</button>`;
     } else {
-      primaryBtnHtml = `<button type="button" class="wgd-btn start" id="wgdStartBtn">🚀 自动启动（选最便宜）</button>`;
+      primaryBtnHtml = `<button type="button" class="wgd-btn start" id="wgdStartBtn">${only350w ? "🎯 专注抢 ¥1.78（vGPU-48GB-350W）" : "🚀 自动启动（选最便宜）"}</button>`;
     }
 
     const cloneBtnHtml = (!isRunning && d.bestCloneCandidate)
@@ -778,6 +782,12 @@
         </div>
         <div class="wgd-auto-row">
           <label class="wgd-switch">
+            <input type="checkbox" id="wgdOnly350wToggle" ${only350w ? "checked" : ""}>
+            <span>🎯 专注 ¥1.78 的机器（vGPU-48GB-350W，只抢这个）</span>
+          </label>
+        </div>
+        <div class="wgd-auto-row">
+          <label class="wgd-switch">
             <input type="checkbox" id="wgdSwitchCheaperToggle" ${switchCheaper ? "checked" : ""}>
             <span>运行中发现更便宜机器自动静默热切换</span>
           </label>
@@ -817,27 +827,39 @@
     body.querySelector("#wgdStopBtn")?.addEventListener("click", doStop);
     body.querySelector("#wgdPowerOffBtn")?.addEventListener("click", doPowerOff);
     body.querySelector("#wgdRefreshBtn")?.addEventListener("click", refresh);
-    body.querySelector("#wgdAutoToggle")?.addEventListener("change", (e) => {
-      const inp = body.querySelector("#wgdAutoMinutesInput");
-      const sw = body.querySelector("#wgdSwitchCheaperToggle");
-      saveAutoShutdown(e.target.checked, inp ? inp.value : autoMins, sw ? sw.checked : switchCheaper);
-    });
-    body.querySelector("#wgdSwitchCheaperToggle")?.addEventListener("change", (e) => {
+    const readSettings = () => {
       const inp = body.querySelector("#wgdAutoMinutesInput");
       const tog = body.querySelector("#wgdAutoToggle");
-      saveAutoShutdown(tog ? tog.checked : autoEnabled, inp ? inp.value : autoMins, e.target.checked);
+      const sw = body.querySelector("#wgdSwitchCheaperToggle");
+      const o350 = body.querySelector("#wgdOnly350wToggle");
+      return {
+        enabled: tog ? tog.checked : autoEnabled,
+        minutes: inp ? inp.value : autoMins,
+        switchCheaper: sw ? sw.checked : switchCheaper,
+        only350w: o350 ? o350.checked : only350w,
+      };
+    };
+    body.querySelector("#wgdAutoToggle")?.addEventListener("change", () => {
+      const s = readSettings();
+      saveAutoShutdown(s.enabled, s.minutes, s.switchCheaper, s.only350w);
+    });
+    body.querySelector("#wgdOnly350wToggle")?.addEventListener("change", () => {
+      const s = readSettings();
+      saveAutoShutdown(s.enabled, s.minutes, s.switchCheaper, s.only350w);
+    });
+    body.querySelector("#wgdSwitchCheaperToggle")?.addEventListener("change", () => {
+      const s = readSettings();
+      saveAutoShutdown(s.enabled, s.minutes, s.switchCheaper, s.only350w);
     });
     body.querySelectorAll("[data-auto-min]").forEach((el) => {
       el.addEventListener("click", () => {
-        const sw = body.querySelector("#wgdSwitchCheaperToggle");
-        saveAutoShutdown(true, Number(el.dataset.autoMin), sw ? sw.checked : switchCheaper);
+        const s = readSettings();
+        saveAutoShutdown(true, Number(el.dataset.autoMin), s.switchCheaper, s.only350w);
       });
     });
     body.querySelector("#wgdAutoSaveBtn")?.addEventListener("click", () => {
-      const inp = body.querySelector("#wgdAutoMinutesInput");
-      const tog = body.querySelector("#wgdAutoToggle");
-      const sw = body.querySelector("#wgdSwitchCheaperToggle");
-      saveAutoShutdown(tog ? tog.checked : true, inp ? inp.value : autoMins, sw ? sw.checked : switchCheaper);
+      const s = readSettings();
+      saveAutoShutdown(s.enabled, s.minutes, s.switchCheaper, s.only350w);
     });
   }
 
@@ -858,43 +880,34 @@
 
     statusEl.style.color = "";
 
+    if (titleEl) titleEl.textContent = "GPU 服务器";
     if (isRunning && isReady) {
-      if (titleEl) titleEl.textContent = "关闭 GPU 服务器";
       statusEl.textContent = `${shortAlias} 运行中${priceTag} · Qwen4 就绪`;
       if (dotEl) { dotEl.hidden = false; dotEl.style.background = "#10b981"; }
     } else if (isRunning) {
-      if (titleEl) titleEl.textContent = "关闭 GPU 服务器";
       statusEl.textContent = `${shortAlias} 已开机${priceTag} · 拉起 Qwen4…`;
       if (dotEl) { dotEl.hidden = false; dotEl.style.background = "#f59e0b"; }
     } else if (isStarting) {
-      if (titleEl) titleEl.textContent = "正在启动 GPU 服务器";
       statusEl.textContent = `${shortAlias} 开机中${priceTag} · 点击看进度`;
       if (dotEl) { dotEl.hidden = false; dotEl.style.background = "#f59e0b"; }
     } else if (isStopping) {
-      if (titleEl) titleEl.textContent = "正在关闭 GPU 服务器";
       statusEl.textContent = `${shortAlias} 关机中 · 点击看进度`;
       if (dotEl) { dotEl.hidden = false; dotEl.style.background = "#9ca3af"; }
     } else if (isWatching) {
-      if (titleEl) titleEl.textContent = "正在自动选卡启动";
-      statusEl.textContent = d.bestCloneCandidate
-        ? `无现成卡 · 可克隆 ${d.bestCloneCandidate.alias}`
-        : `盯卡中 · 点击查看完整过程`;
+      statusEl.textContent = d.onlyCheapest350w
+        ? `专注抢 ¥1.78 中 · 点击查看`
+        : `自动盯卡中 · 点击查看`;
       if (dotEl) { dotEl.hidden = false; dotEl.style.background = "#3b82f6"; }
     } else if (isBalanceErr) {
-      if (titleEl) titleEl.textContent = "启动 GPU 服务器";
-      statusEl.textContent = `余额不足，请先充值`;
+      statusEl.textContent = `余额不足 · 点击查看`;
       statusEl.style.color = "#ef4444";
       if (dotEl) { dotEl.hidden = false; dotEl.style.background = "#ef4444"; }
     } else if (hasPowerErr) {
-      if (titleEl) titleEl.textContent = "启动 GPU 服务器";
       statusEl.textContent = d.powerError;
       statusEl.style.color = "#ef4444";
       if (dotEl) { dotEl.hidden = false; dotEl.style.background = "#ef4444"; }
     } else {
-      if (titleEl) titleEl.textContent = "启动 GPU 服务器";
-      statusEl.textContent = d.bestCloneCandidate
-        ? `自动选最便宜 · 可克隆 ${d.bestCloneCandidate.priceText}`
-        : `自动选 ${shortAlias}${priceTag}（空卡 ${d.gpuIdle}/${d.gpuAll}）`;
+      statusEl.textContent = `已关机 · 点击进入控制台`;
       if (dotEl) { dotEl.hidden = true; }
     }
 
@@ -943,17 +956,13 @@
     } catch {}
   }
 
-  btn.addEventListener("click", async () => {
+  btn.addEventListener("click", () => {
     ensureAudio();
     if ("Notification" in window && Notification.permission === "default") {
       try { Notification.requestPermission(); } catch {}
     }
+    // Only open the right-side GPU console drawer; starting/stopping is explicitly triggered inside.
     openDrawer();
-    const status = String(lastState?.instanceStatus || "unknown");
-    // When completely idle & shutdown, clicking the shortcut starts automatically and shows the full process on the right.
-    if (status === "shutdown" && !lastState?.running && !lastState?.powerError) {
-      await doStart();
-    }
   });
 
   document.addEventListener("visibilitychange", () => {

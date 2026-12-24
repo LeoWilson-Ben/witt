@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 final class ConversationEventStream {
     private static final int READ_TIMEOUT_MS = 45_000;
+    private static final long STALE_ACTIVITY_MS = 22_000L;
     private static final long PAUSE_GRACE_MS = 30_000L;
     private static final long INITIAL_RETRY_MS = 500L;
     private static final long MAX_RETRY_MS = 8_000L;
@@ -55,6 +56,8 @@ final class ConversationEventStream {
     private volatile String activeTargetId = "";
     private volatile int activeLoopGen = -1;
     private volatile boolean loopRunning = false;
+    private volatile boolean backoffSleeping = false;
+    private volatile long lastActivityAtMs = 0L;
     private volatile HttpURLConnection activeConnection;
     private ScheduledFuture<?> pendingDisconnect;
 
@@ -67,8 +70,12 @@ final class ConversationEventStream {
     }
 
     private boolean isHealthyFor(String id) {
-        return foreground && loopRunning && id != null && id.equals(activeTargetId) &&
-            activeLoopGen == generation.get();
+        if (!foreground || !loopRunning || backoffSleeping || id == null ||
+                !id.equals(activeTargetId) || activeLoopGen != generation.get()) {
+            return false;
+        }
+        long ageMs = System.currentTimeMillis() - lastActivityAtMs;
+        return ageMs >= 0L && ageMs < STALE_ACTIVITY_MS;
     }
 
     private void cancelPendingDisconnect() {
@@ -106,6 +113,8 @@ final class ConversationEventStream {
             activeTargetId = targetId;
             activeLoopGen = currentGen;
             loopRunning = true;
+            backoffSleeping = false;
+            lastActivityAtMs = System.currentTimeMillis();
         }
         executor.execute(() -> runLoop(targetId, currentGen));
     }
@@ -210,6 +219,7 @@ final class ConversationEventStream {
                         throw new IllegalStateException("SSE status " + status);
                     }
                     retryDelayMs = INITIAL_RETRY_MS;
+                    lastActivityAtMs = System.currentTimeMillis();
                     readStream(connection.getInputStream(), targetId, currentGen);
                 } catch (Exception ignored) {
                     // A foreground reconnect immediately receives a fresh snapshot, so no event is lost.
@@ -220,11 +230,14 @@ final class ConversationEventStream {
                 if (!foreground || currentGen != generation.get() || !targetId.equals(conversationId)) {
                     return;
                 }
+                backoffSleeping = true;
                 try {
                     Thread.sleep(retryDelayMs);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     return;
+                } finally {
+                    backoffSleeping = false;
                 }
                 retryDelayMs = Math.min(MAX_RETRY_MS, retryDelayMs * 2L);
             }
@@ -247,6 +260,7 @@ final class ConversationEventStream {
             while (foreground && currentGen == generation.get() &&
                     targetId.equals(conversationId) &&
                     (line = reader.readLine()) != null) {
+                lastActivityAtMs = System.currentTimeMillis();
                 if (line.isEmpty()) {
                     if (data.length() > 0) dispatch(event, data.toString());
                     event = "message";

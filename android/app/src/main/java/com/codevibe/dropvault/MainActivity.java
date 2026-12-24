@@ -51,8 +51,10 @@ public class MainActivity extends Activity {
     private final ExecutorService sseExecutor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Object deltaLock = new Object();
+    private String pendingSnapshotData;
     private String pendingDeltaData;
     private boolean deltaFlushScheduled;
+    private volatile boolean activityResumed;
     private long lastAutoUpdateCheckMs;
     private static final long AUTO_UPDATE_INTERVAL_MS = 15 * 60_000L;
     private static final long DELTA_COALESCE_MS = 50L;
@@ -134,6 +136,11 @@ public class MainActivity extends Activity {
                     synchronized (deltaLock) {
                         pendingDeltaData = null;
                         deltaFlushScheduled = false;
+                        if (!activityResumed) {
+                            pendingSnapshotData = data;
+                            return;
+                        }
+                        pendingSnapshotData = null;
                     }
                     mainHandler.removeCallbacks(flushPendingDelta);
                     callJs("window.DropVault.onConversation(" + JSONObject.quote(data) + ")");
@@ -142,6 +149,10 @@ public class MainActivity extends Activity {
                     boolean shouldSchedule;
                     synchronized (deltaLock) {
                         pendingDeltaData = data;
+                        if (!activityResumed) {
+                            deltaFlushScheduled = false;
+                            return;
+                        }
                         shouldSchedule = !deltaFlushScheduled;
                         deltaFlushScheduled = true;
                     }
@@ -464,13 +475,21 @@ public class MainActivity extends Activity {
     }
 
     private void flushDeltaToWebView() {
+        String snapshot;
         String data;
         synchronized (deltaLock) {
+            snapshot = pendingSnapshotData;
+            pendingSnapshotData = null;
             data = pendingDeltaData;
             pendingDeltaData = null;
             deltaFlushScheduled = false;
         }
-        if (data != null && webView != null && !isFinishing() && !isDestroyed()) {
+        if (webView == null || isFinishing() || isDestroyed()) return;
+        if (snapshot != null) {
+            webView.evaluateJavascript(
+                "window.DropVault.onConversation(" + JSONObject.quote(snapshot) + ")", null);
+        }
+        if (data != null) {
             webView.evaluateJavascript(
                 "window.DropVault.onConversationDelta(" + JSONObject.quote(data) + ")", null);
         }
@@ -507,6 +526,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        activityResumed = true;
+        eventStream.onResume();
         if (webView != null) {
             webView.resumeTimers();
             webView.onResume();
@@ -518,11 +539,11 @@ public class MainActivity extends Activity {
         UpdateManager.tryInstallPending(this);
         mainHandler.removeCallbacks(foregroundUpdateCheck);
         mainHandler.postDelayed(foregroundUpdateCheck, 1500L);
-        eventStream.onResume();
     }
 
     @Override
     protected void onPause() {
+        activityResumed = false;
         mainHandler.removeCallbacks(foregroundUpdateCheck);
         mainHandler.removeCallbacks(flushPendingDelta);
         synchronized (deltaLock) {
